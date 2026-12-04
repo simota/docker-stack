@@ -480,8 +480,8 @@ pub fn dismiss_compose(app: &Backend, project: &str) {
 }
 
 pub fn subscribe_logs(app: &Backend, id: String) -> R<u32> {
-    // Fetch as much history as the view will keep, bounded to keep the first batch sane.
-    let tail = app.config().log_lines().min(10_000) as usize;
+    // As much history as the view keeps, up to LOG_HISTORY_MAX.
+    let tail = app.config().log_lines().min(crate::config::LOG_HISTORY_MAX) as usize;
     let engine = app.state().engine()?;
     let ui = app.clone();
     Ok(app.streams().logs(engine, id, tail, move |sub| {

@@ -161,7 +161,7 @@ Settings live in `$XDG_CONFIG_HOME/docker-stack/config.toml` (default `~/.config
 | Key | Default | Meaning |
 |---|---|---|
 | `context` | none | Docker context to pin; none follows the CLI default |
-| `log_lines` | `10000` | Lines kept per open log (100–1,000,000) |
+| `log_lines` | `10000` | Lines kept per open log (100–1,000,000; out-of-range values are clamped). A log opens with at most 10,000 lines of history |
 | `theme` | `"system"` | `"system"` / `"light"` / `"dark"` |
 | `show_stopped` | `true` | Show stopped containers |
 | `language` | `"system"` | `"system"` / `"en"` / `"ja"` |

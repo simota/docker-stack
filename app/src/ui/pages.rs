@@ -25,7 +25,7 @@ use super::stack_map::{self, MapSheet};
 use super::{Act, Ctx, Page, tokens, widgets};
 use crate::backend::{Backend, UiEvent};
 use crate::commands;
-use crate::config::{LOG_LINES_MAX, LOG_LINES_MIN, LanguagePref, ThemePref};
+use crate::config::{Config, LOG_LINES_MAX, LOG_LINES_MIN, LanguagePref, ThemePref};
 use crate::dto::{
     ComposeCommand, ConnState, Container, ContainerAction, ContainerState, ExecOutput, ExecShell,
     Freshness, InspectKind, LogEnd, LogStream, OpKey, PruneKind, RestartChoice, RunForm, RunResult,
@@ -44,6 +44,16 @@ const ACTIONS_WIDTH: f32 = 7.0 * ICON_BUTTON + 6.0 * tokens::SPACE_1 + 2.0 * tok
 fn actions_width(n: usize) -> f32 {
     let n = n.max(1) as f32;
     n * ICON_BUTTON + (n - 1.0) * tokens::SPACE_1 + 2.0 * tokens::SPACE_3 + tokens::SPACE_3
+}
+
+/// The theme and language choices in Settings, in the order of their segments.
+const THEME_SEGMENTS: [ThemePref; 3] = [ThemePref::System, ThemePref::Light, ThemePref::Dark];
+const LANGUAGE_SEGMENTS: [LanguagePref; 3] =
+    [LanguagePref::System, LanguagePref::En, LanguagePref::Ja];
+
+/// The segment that shows `value`.
+fn segment_of<T: PartialEq>(segments: &[T], value: T) -> usize {
+    segments.iter().position(|s| *s == value).unwrap_or(0)
 }
 
 /// What a row button does, for its tooltip.
@@ -3671,11 +3681,7 @@ impl SettingsView {
 
         let appearance = section(cx, left, t.appearance());
         let row = aligned_field(cx, appearance, t.theme());
-        let theme_index = match cx.config.theme {
-            ThemePref::System => 0,
-            ThemePref::Light => 1,
-            ThemePref::Dark => 2,
-        };
+        let theme_index = segment_of(&THEME_SEGMENTS, cx.config.theme);
         let theme = cx.tree.insert(
             Some(row),
             SegmentedControl::new(
@@ -3685,11 +3691,7 @@ impl SettingsView {
             .with_selected(&[theme_index]),
         );
         let row = aligned_field(cx, appearance, t.language());
-        let lang_index = match cx.config.language {
-            LanguagePref::System => 0,
-            LanguagePref::En => 1,
-            LanguagePref::Ja => 2,
-        };
+        let lang_index = segment_of(&LANGUAGE_SEGMENTS, cx.config.language);
         let language = cx.tree.insert(
             Some(row),
             SegmentedControl::new(
@@ -3706,9 +3708,11 @@ impl SettingsView {
 
         let logs = section(cx, left, t.logs());
         let row = field(cx, logs, t.log_lines());
-        let log_lines = cx
-            .tree
-            .insert(Some(row), TextField::new("10000", tokens::FIELD_NUMBER));
+        let default_lines = Config::default().log_lines.to_string();
+        let log_lines = cx.tree.insert(
+            Some(row),
+            TextField::new(&default_lines, tokens::FIELD_NUMBER),
+        );
         cx.tree.set_accessible_label(log_lines, t.log_lines());
         let lines = cx.config.log_lines.to_string();
         cx.tree
@@ -3817,11 +3821,11 @@ impl SettingsView {
         if src == self.theme
             && let Some(SelectionChanged(i)) = m.downcast_ref::<SelectionChanged>()
         {
-            config.theme = [ThemePref::System, ThemePref::Light, ThemePref::Dark][*i];
+            config.theme = THEME_SEGMENTS[*i];
         } else if src == self.language
             && let Some(SelectionChanged(i)) = m.downcast_ref::<SelectionChanged>()
         {
-            config.language = [LanguagePref::System, LanguagePref::En, LanguagePref::Ja][*i];
+            config.language = LANGUAGE_SEGMENTS[*i];
         } else if src == self.tray
             && let Some(CheckboxChanged(state)) = m.downcast_ref::<CheckboxChanged>()
         {
@@ -3839,7 +3843,7 @@ impl SettingsView {
                 .map(|f| f.text().trim().to_owned())
                 .unwrap_or_default();
             match text.parse::<u32>() {
-                Ok(n) => config.log_lines = n.clamp(LOG_LINES_MIN, LOG_LINES_MAX),
+                Ok(n) => config.log_lines = crate::config::clamp_log_lines(n),
                 Err(_) => return cx.toast(cx.t.log_lines_range(LOG_LINES_MIN, LOG_LINES_MAX)),
             }
             let shown = config.log_lines.to_string();
