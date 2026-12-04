@@ -206,7 +206,6 @@ mod tests {
 
     #[test]
     fn ignores_unknown_keys_clamps_and_logs_warning_on_corrupt_toml() {
-        // A-008 / R-05
         let c = Config::parse("future_key = 3\nlog_lines = 5\ntheme = \"light\"\n");
         assert_eq!(c.log_lines, LOG_LINES_MIN);
         assert_eq!(c.theme, ThemePref::Light);
@@ -226,7 +225,6 @@ mod tests {
 
     #[test]
     fn save_to_and_load_from_roundtrip_and_xdg_path_precedence() {
-        // A-009 / R-07
         assert_eq!(
             resolve_path(Some(Path::new("/xdg")), Some(Path::new("/home/u"))),
             Some(PathBuf::from("/xdg/docker-stack/config.toml"))

@@ -343,7 +343,6 @@ mod tests {
 
     #[test]
     fn compose_env_propagates_tls_context_and_cert_dir() {
-        // A-003 / R-03
         let tls = TlsFiles {
             ca: PathBuf::from("/certs/docker/ca.pem"),
             cert: PathBuf::from("/certs/docker/cert.pem"),
@@ -373,7 +372,7 @@ mod tests {
 
     #[test]
     fn forward_lines_caps_unterminated_single_line_bytes() {
-        // P-009: newline-free streams are truncated at MAX_COMPOSE_LINE_BYTES instead of growing unboundedly.
+        // newline-free streams are truncated at MAX_COMPOSE_LINE_BYTES instead of growing unboundedly.
         use futures::StreamExt;
         let mut raw = Vec::new();
         raw.extend_from_slice(b"first\r\n");
@@ -396,7 +395,7 @@ mod tests {
 
     #[test]
     fn spawn_logged_command_kills_hung_process_on_timeout() {
-        // P-010: hung child processes are killed and report a timeout exit.
+        // hung child processes are killed and report a timeout exit.
         use futures::StreamExt;
 
         let mut ok_cmd = Command::new("sh");

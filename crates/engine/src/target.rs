@@ -391,7 +391,6 @@ mod tests {
 
     #[test]
     fn context_tls_and_ssh_support_are_classified() {
-        // A-003 / R-03
         let tmp = std::env::temp_dir().join(format!("ds-ctx-tls-{}", std::process::id()));
         write_context(&tmp, "secure", "tcp://10.0.0.2:2376", false, true);
         write_context(&tmp, "sshbox", "ssh://ops@10.0.0.3", false, false);
@@ -433,7 +432,6 @@ mod tests {
 
     #[test]
     fn precedence_orders_docker_host_context_rootless_and_default() {
-        // A-006, A-009 / R-03, R-07
         let tmp = std::env::temp_dir().join(format!("ds-prec-{}", std::process::id()));
         let xdg = tmp.join("run");
         std::fs::create_dir_all(&xdg).unwrap();
@@ -515,7 +513,7 @@ mod tests {
 
     #[test]
     fn find_context_resolves_by_sha256_in_constant_reads() {
-        // P-011: direct context lookup reads one meta.json instead of scanning all K contexts.
+        // direct context lookup reads one meta.json instead of scanning all K contexts.
         let tmp = std::env::temp_dir().join(format!("ds-find-ctx-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         for i in 0..30 {
@@ -558,7 +556,7 @@ mod tests {
 
     #[test]
     fn preflight_connects_async_and_times_out_or_errors_without_blocking() {
-        // P-012: preflight uses non-blocking tokio UnixStream::connect with a bounded timeout.
+        // preflight uses non-blocking tokio UnixStream::connect with a bounded timeout.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

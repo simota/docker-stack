@@ -495,8 +495,9 @@ pub struct SystemUsage {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
-    /// Increases on every change; the UI keeps the snapshot with the highest revision,
-    /// since an invoke reply and an event may arrive in either order.
+    /// Increases on every change. The UI reads one snapshot at start and then applies
+    /// patches from the event channel, some of which may be older than that snapshot:
+    /// it ignores a patch whose revision is not higher than the one it has.
     pub revision: u32,
     pub conn: ConnState,
     pub target: Target,
@@ -514,7 +515,7 @@ pub struct Snapshot {
 }
 
 /// Incremental state delta: unchanged resource slices are `None` so high-rate
-/// progress ticks (`pull`, `compose`) do not clone or serialize unaffected lists.
+/// progress ticks (`pull`, `compose`) do not clone unaffected lists.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatePatch {
     pub revision: u32,
@@ -1188,7 +1189,6 @@ mod tests {
 
     #[test]
     fn compose_labels_dto_omits_host_filesystem_paths() {
-        // A-007 / R-13
         let c = engine::ContainerSummary {
             id: "abc".into(),
             name: "web".into(),

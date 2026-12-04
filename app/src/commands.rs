@@ -1,4 +1,4 @@
-//! The fixed set of operations the UI may run (design doc §4). There is no generic
+//! The fixed set of operations the UI may run (see AGENTS.md). There is no generic
 //! Docker API passthrough: the socket is root-equivalent.
 
 use engine::{ExecInput, ResourceKind, TtySize};
@@ -648,7 +648,6 @@ mod tests {
 
     #[tokio::test]
     async fn use_context_resolves_directly_and_config_store_releases_mem_lock_during_disk_save() {
-        // A-003, A-006 / R-03 + P-011
         let lookups = Arc::new(AtomicUsize::new(0));
         let find = |n: &str| {
             lookups.fetch_add(1, Ordering::SeqCst);

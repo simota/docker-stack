@@ -166,7 +166,6 @@ mod tests {
 
     #[test]
     fn dropping_receiver_aborts_silent_producer() {
-        // A-001 / R-10
         let held = Arc::new(());
         let token = held.clone();
         let stream = futures::stream::poll_fn(move |_cx| {
@@ -185,7 +184,7 @@ mod tests {
 
     #[test]
     fn external_handle_avoids_starting_fallback_runtime() {
-        // P-015: injecting a host runtime handle runs tasks on it without spawning engine-io.
+        // injecting a host runtime handle runs tasks on it without spawning engine-io.
         let ext = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("host-rt-test")

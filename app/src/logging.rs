@@ -217,7 +217,7 @@ mod tests {
 
     #[test]
     fn subscriber_records_span_fields_and_elapsed_microseconds() {
-        // P-016: debug spans record fields and elapsed_us on close for diagnostics.
+        // debug spans record fields and elapsed_us on close for diagnostics.
         let ((), lines) = capture(|| {
             let span = tracing::debug_span!(
                 "refresh_list",

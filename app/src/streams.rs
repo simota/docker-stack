@@ -493,7 +493,6 @@ mod tests {
 
     #[tokio::test]
     async fn stats_forwards_errors_and_eof_to_channel() {
-        // A-005 / R-05
         let sample = engine::StatsSample {
             cpu_percent: 12.5,
             mem_usage: 1024,
@@ -524,7 +523,6 @@ mod tests {
 
     #[tokio::test]
     async fn streams_self_clean_on_exit_and_clear_aborts_active_tasks() {
-        // A-001 / R-10
         let streams = Streams::default();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         streams.spawn_registered(None, None, |guard| {
@@ -607,7 +605,7 @@ mod tests {
 
     #[tokio::test]
     async fn log_stream_rate_limits_bursts_and_halts_on_unacked_window() {
-        // P-001: 1 MiB flood flushes at most once per tick window and pauses after STREAM_MAX_IN_FLIGHT=4
+        // 1 MiB flood flushes at most once per tick window and pauses after STREAM_MAX_IN_FLIGHT=4
         // unacked batches until ack_stream releases credits, losing zero bytes.
         let chunk_size = 32 * 1024;
         let total_chunks = 32usize; // 1 MiB total -> 8 batches of 128 KiB
@@ -638,7 +636,7 @@ mod tests {
             .await;
         });
 
-        // Drain initial 128 KiB into batch; before any tick fires, 0 IPC batches are emitted!
+        // Drain initial 128 KiB into batch; before any tick fires, no batch is sent to the UI.
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
@@ -687,7 +685,7 @@ mod tests {
 
     #[tokio::test]
     async fn exec_stream_caps_chunk_bytes_and_respects_ack_window() {
-        // P-001 & P-014: exec chunks cap at EXEC_FLUSH_BYTES (64 KiB) and pause at STREAM_MAX_IN_FLIGHT.
+        // exec chunks cap at EXEC_FLUSH_BYTES (64 KiB) and pause at STREAM_MAX_IN_FLIGHT.
         let b64 = base64::engine::general_purpose::STANDARD;
         let big = vec![b'z'; EXEC_FLUSH_BYTES * 6]; // 384 KiB single burst -> 6 frames of 64 KiB
         let stream = futures::stream::iter(vec![big]).chain(futures::stream::pending());

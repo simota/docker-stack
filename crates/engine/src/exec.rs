@@ -268,7 +268,7 @@ mod tests {
 
     #[test]
     fn exec_coalesces_resize_bursts_without_blocking_stdin_and_bounds_queue() {
-        // P-008: resize storms coalesce to latest-wins on a separate lane without blocking stdin,
+        // resize storms coalesce to latest-wins on a separate lane without blocking stdin,
         // and stdin queue capacity is bounded at EXEC_STDIN_CAPACITY.
         futures::executor::block_on(spawn(async {
             let (stdin_pipe_client, mut stdin_pipe_server) = tokio::io::duplex(4096);

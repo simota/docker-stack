@@ -2488,7 +2488,6 @@ mod tests {
 
     #[tokio::test]
     async fn container_create_event_marks_images_dirty_and_refreshes_usage() {
-        // A-002 / R-12
         let backend = Arc::new(FakeBackend::default());
         *backend.images.lock().unwrap() = vec![engine::ImageSummary {
             id: "sha256:1111111111111111".into(),
@@ -2529,7 +2528,6 @@ mod tests {
 
     #[tokio::test]
     async fn older_concurrent_refresh_does_not_overwrite_newer_list() {
-        // A-002 / R-12
         let backend = Arc::new(FakeBackend::default());
         let (init_tx, init_rx) = tokio::sync::oneshot::channel();
         let (slow_tx, slow_rx) = tokio::sync::oneshot::channel();
@@ -2588,7 +2586,6 @@ mod tests {
 
     #[tokio::test]
     async fn reconnect_clears_inflight_pulls_and_aborts_compose_across_generations() {
-        // A-001, A-004 / R-10, R-11
         let backend = Arc::new(FakeBackend::default());
         let pull_token = Arc::new(());
         let held_pull = pull_token.clone();
@@ -2686,7 +2683,7 @@ mod tests {
 
     #[tokio::test]
     async fn pull_progress_patches_omit_unchanged_resource_lists() {
-        // P-003: high-rate pull progress patches serialize None for unchanged lists.
+        // high-rate pull progress patches carry None for unchanged lists.
         let backend = Arc::new(FakeBackend::default());
         let (pull_tx, pull_rx) = futures::channel::mpsc::unbounded();
         let pull_rx = Arc::new(Mutex::new(Some(pull_rx)));
@@ -2749,7 +2746,7 @@ mod tests {
 
     #[tokio::test]
     async fn noisy_container_events_are_ignored_while_lifecycle_events_refresh() {
-        // P-007: exec_*, resize, top, attach do not trigger containers/json re-lists.
+        // exec_*, resize, top, attach do not trigger containers/json re-lists.
         let backend = Arc::new(FakeBackend::default());
         let (ev_tx, ev_rx) = futures::channel::mpsc::unbounded();
         *backend.events_rx.lock().unwrap() = Some(ev_rx);
@@ -2840,7 +2837,7 @@ mod tests {
 
     #[tokio::test]
     async fn compose_ring_caps_lines_evicts_finished_runs_and_supports_cancel_and_dismiss() {
-        // P-009 & P-010: VecDeque 500-line ring, MAX_COMPOSE_RUNS=8 eviction, cancel & dismiss.
+        // VecDeque 500-line ring, MAX_COMPOSE_RUNS=8 eviction, cancel & dismiss.
         let backend = Arc::new(FakeBackend::default());
         *backend.compose_factory.lock().unwrap() = Some(Box::new(|| {
             let lines = (0..600)
@@ -2946,7 +2943,7 @@ mod tests {
 
     #[tokio::test]
     async fn superseding_connect_aborts_prior_inflight_connect_task() {
-        // P-012: retry_now / context switch aborts any stuck prior connect task.
+        // retry_now / context switch aborts any stuck prior connect task.
         let backend = Arc::new(FakeBackend::default());
         let stuck_token = Arc::new(());
         let held = stuck_token.clone();

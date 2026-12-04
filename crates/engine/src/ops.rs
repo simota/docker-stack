@@ -1550,7 +1550,7 @@ mod tests {
 
     #[test]
     fn event_filters_restrict_daemon_event_types() {
-        // P-007: server-side event subscription filters out builder/plugin/daemon noise.
+        // server-side event subscription filters out builder/plugin/daemon noise.
         let filters = event_filters();
         let types = filters.get("type").expect("type filter");
         assert_eq!(types, &["container", "image", "volume", "network"]);
@@ -1594,7 +1594,7 @@ mod tests {
 
     #[test]
     fn spawn_op_enforces_end_to_end_deadline() {
-        // P-010: stalled operations time out cleanly instead of hanging forever.
+        // stalled operations time out cleanly instead of hanging forever.
         let ok_res = futures::executor::block_on(spawn_op_with_timeout(
             Duration::from_millis(200),
             "unix:///test".into(),
