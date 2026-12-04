@@ -396,8 +396,8 @@ impl Volume {
             driver: v.driver.clone(),
             mountpoint: v.mountpoint.clone(),
             created_at: v.created_at.clone(),
-            compose_project: v.labels.get("com.docker.compose.project").cloned(),
-            anonymous: v.labels.contains_key("com.docker.volume.anonymous"),
+            compose_project: v.compose_project().map(str::to_owned),
+            anonymous: v.is_anonymous(),
             size: size.map(|s| s as f64),
         }
     }

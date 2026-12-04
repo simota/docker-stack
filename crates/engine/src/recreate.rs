@@ -14,11 +14,9 @@ use serde_json::{Map, Value, json};
 
 use crate::EngineError;
 use crate::model::ImageFreshness;
+use crate::template::{is_anonymous_name, strings};
 
 type R<T> = Result<T, EngineError>;
-
-/// The label compose puts on the containers it manages.
-const COMPOSE_PROJECT: &str = "com.docker.compose.project";
 
 /// What [`replace`] needs to make the new container and to put the old one back.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,7 +41,7 @@ pub(crate) fn reference(container: &Value) -> R<String> {
     if reference.is_empty() || is_image_id(reference) {
         return Err(EngineError::Local(format!(
             "This container was created from image ID {}, not a tag, so there is no newer image to look for.",
-            short(reference.trim_start_matches("sha256:"))
+            crate::short_id(reference)
         )));
     }
     Ok(reference.to_owned())
@@ -72,7 +70,7 @@ pub(crate) fn plan(container: &Value, old_image: Option<&Value>, reference: &str
     let config = container["Config"].as_object().cloned().unwrap_or_default();
     if let Some(project) = config
         .get("Labels")
-        .and_then(|l| l.get(COMPOSE_PROJECT))
+        .and_then(|l| l.get(crate::model::COMPOSE_PROJECT_LABEL))
         .and_then(Value::as_str)
     {
         return Err(EngineError::Local(format!(
@@ -106,7 +104,7 @@ pub(crate) fn plan(container: &Value, old_image: Option<&Value>, reference: &str
     let own_hostname = body
         .get("Hostname")
         .and_then(Value::as_str)
-        .is_some_and(|h| h.is_empty() || h == short(id));
+        .is_some_and(|h| h.is_empty() || h == crate::short_id(id));
     if own_hostname || network_mode == "host" || network_mode.starts_with("container:") {
         body.remove("Hostname");
         if network_mode.starts_with("container:") {
@@ -161,7 +159,7 @@ pub(crate) fn plan(container: &Value, old_image: Option<&Value>, reference: &str
     let running =
         state["Running"].as_bool() == Some(true) || state["Restarting"].as_bool() == Some(true);
     Ok(Plan {
-        parked: format!("{name}-replaced-{}", short(id)),
+        parked: format!("{name}-replaced-{}", crate::short_id(id)),
         name,
         body: Value::Object(body),
         networks,
@@ -245,7 +243,7 @@ fn keep_anonymous_volumes(host: &mut Map<String, Value>, container: &Value) {
             let read_only = m["RW"].as_bool() == Some(false);
             Some((m["Destination"].as_str()?, m["Name"].as_str()?, read_only))
         })
-        .filter(|(target, name, _)| !target.is_empty() && is_anonymous(name))
+        .filter(|(target, name, _)| !target.is_empty() && is_anonymous_name(name))
         .collect();
     let mut mounts: Vec<Value> = host
         .get("Mounts")
@@ -298,7 +296,7 @@ fn endpoint_to_keep(endpoint: &Value, id: &str, network: &str) -> Value {
     if network != "bridge" {
         let aliases: Vec<Value> = strings(&endpoint["Aliases"])
             .into_iter()
-            .filter(|a| a != short(id) && a != id)
+            .filter(|a| a != crate::short_id(id) && a != id)
             .map(Value::String)
             .collect();
         if !aliases.is_empty() {
@@ -344,23 +342,6 @@ fn is_set(v: &Value) -> bool {
         Value::String(s) => !s.is_empty(),
         _ => true,
     }
-}
-
-fn strings(v: &Value) -> Vec<String> {
-    v.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|s| s.as_str().map(str::to_owned))
-        .collect()
-}
-
-fn short(id: &str) -> &str {
-    &id[..id.len().min(12)]
-}
-
-/// Docker names an anonymous volume with 64 hex digits.
-fn is_anonymous(name: &str) -> bool {
-    name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// `sha256:<hex>` or bare hex: an image ID rather than a name.
@@ -683,7 +664,7 @@ mod tests {
     #[test]
     fn compose_containers_and_bad_inspect_data_are_refused() {
         let mut c = container();
-        c["Config"]["Labels"][COMPOSE_PROJECT] = json!("shop");
+        c["Config"]["Labels"][crate::model::COMPOSE_PROJECT_LABEL] = json!("shop");
         let e = plan(&c, None, "x:1").unwrap_err();
         assert!(e.to_string().contains("shop"), "{e}");
         let e = plan(&json!({"Id": ID}), None, "x:1").unwrap_err();

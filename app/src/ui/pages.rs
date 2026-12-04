@@ -1438,7 +1438,7 @@ fn container_grid_row(row: &Row, cx: &Ctx, updates: &HashMap<String, Freshness>)
                 ],
             )
             .look(0, CellLook::StrongOutlinedBadge(state_tone(c.state)))
-            .detail(1, &c.id[..c.id.len().min(12)])
+            .detail(1, engine::short_id(&c.id))
             .detail(2, c.ports.join(", "))
             .detail(3, model::freshness_note(updates.get(&c.id), t))
             .buttons(ACTIONS, buttons)
@@ -3428,7 +3428,7 @@ impl NetworksView {
                         n.scope.clone(),
                         flags.join(", "),
                         usage_text(cx, users),
-                        model::short_id(&n.id).to_owned(),
+                        engine::short_id(&n.id).to_owned(),
                         String::new(),
                     ],
                 )

@@ -27,18 +27,6 @@ impl ContainerState {
     pub fn is_running(self) -> bool {
         matches!(self, ContainerState::Running | ContainerState::Restarting)
     }
-    pub fn label(self) -> &'static str {
-        match self {
-            ContainerState::Created => "created",
-            ContainerState::Running => "running",
-            ContainerState::Paused => "paused",
-            ContainerState::Restarting => "restarting",
-            ContainerState::Exited => "exited",
-            ContainerState::Removing => "removing",
-            ContainerState::Dead => "dead",
-            ContainerState::Unknown => "unknown",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +54,9 @@ impl std::fmt::Display for PortMapping {
     }
 }
 
+/// The label `docker compose` puts on the containers and volumes of a project.
+pub(crate) const COMPOSE_PROJECT_LABEL: &str = "com.docker.compose.project";
+
 /// Compose metadata read from the `com.docker.compose.*` labels.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ComposeLabels {
@@ -91,12 +82,6 @@ pub struct ContainerSummary {
     pub volumes: Vec<String>,
 }
 
-impl ContainerSummary {
-    pub fn short_id(&self) -> &str {
-        &self.id[..self.id.len().min(12)]
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageSummary {
     pub id: String,
@@ -108,11 +93,11 @@ pub struct ImageSummary {
 
 impl ImageSummary {
     pub fn short_id(&self) -> &str {
-        let id = self.id.strip_prefix("sha256:").unwrap_or(&self.id);
-        &id[..id.len().min(12)]
+        short_id(&self.id)
     }
+    /// Without a tag (`<none>:<none>` is never in `tags`).
     pub fn is_dangling(&self) -> bool {
-        self.tags.is_empty() || self.tags.iter().all(|t| t == "<none>:<none>")
+        self.tags.is_empty()
     }
 }
 
@@ -123,6 +108,18 @@ pub struct VolumeSummary {
     pub mountpoint: String,
     pub created_at: Option<String>,
     pub labels: BTreeMap<String, String>,
+}
+
+impl VolumeSummary {
+    /// The compose project that created the volume.
+    pub fn compose_project(&self) -> Option<&str> {
+        self.labels.get(COMPOSE_PROJECT_LABEL).map(String::as_str)
+    }
+    /// Created without a name (`docker run -v /path`): dockerd labels it so, and a
+    /// volume prune removes only these unless told otherwise.
+    pub fn is_anonymous(&self) -> bool {
+        self.labels.contains_key("com.docker.volume.anonymous")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -489,6 +486,13 @@ pub fn aggregate_cpu_cores(
     matched.then_some(sum_cores)
 }
 
+/// The short form of a container, image or exec id, as `docker ps` and `docker images`
+/// show it: the first 12 hex digits, without an image's `sha256:`.
+pub fn short_id(id: &str) -> &str {
+    let id = id.strip_prefix("sha256:").unwrap_or(id);
+    &id[..id.len().min(12)]
+}
+
 pub fn format_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = n as f64;
@@ -514,6 +518,33 @@ mod tests {
         assert_eq!(cpu_percent(150, 100, 1200, 1000, 2), 50.0);
         assert_eq!(cpu_percent(100, 100, 1200, 1000, 2), 0.0);
         assert_eq!(cpu_percent(150, 100, 1000, 1000, 2), 0.0);
+    }
+
+    #[test]
+    fn volume_labels_name_its_project_and_whether_it_is_anonymous() {
+        let volume = |labels: &[(&str, &str)]| VolumeSummary {
+            name: "v".into(),
+            driver: "local".into(),
+            mountpoint: String::new(),
+            created_at: None,
+            labels: labels
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        let plain = volume(&[]);
+        assert_eq!(plain.compose_project(), None);
+        assert!(!plain.is_anonymous());
+        let shop = volume(&[("com.docker.compose.project", "shop")]);
+        assert_eq!(shop.compose_project(), Some("shop"));
+        assert!(volume(&[("com.docker.volume.anonymous", "")]).is_anonymous());
+    }
+
+    #[test]
+    fn short_ids_are_twelve_digits_without_the_digest_prefix() {
+        assert_eq!(short_id("sha256:0123456789abcdef"), "0123456789ab");
+        assert_eq!(short_id("0123456789abcdef"), "0123456789ab");
+        assert_eq!(short_id("abc"), "abc");
     }
 
     #[test]

@@ -16,11 +16,6 @@ pub fn format_bytes(n: f64) -> String {
     engine::format_bytes(n.max(0.0) as u64)
 }
 
-pub fn short_id(id: &str) -> &str {
-    let id = id.strip_prefix("sha256:").unwrap_or(id);
-    &id[..id.len().min(12)]
-}
-
 pub fn relative_time(unix_secs: f64, now_secs: f64, t: Tr) -> String {
     let d = (now_secs - unix_secs).max(0.0) as u64;
     const STEPS: [(u64, TimeUnit); 5] = [
@@ -1569,7 +1564,6 @@ mod tests {
 
     #[test]
     fn formats_ids_and_times() {
-        assert_eq!(short_id("sha256:0123456789abcdef"), "0123456789ab");
         let t = Tr(Lang::En);
         assert_eq!(relative_time(100.0, 130.0, t), "just now");
         assert_eq!(relative_time(0.0, 7_200.0, t), "2 hours ago");

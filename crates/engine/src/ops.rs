@@ -20,6 +20,8 @@ use crate::{Engine, EngineError};
 type R<T> = Result<T, EngineError>;
 
 const STREAM_CAPACITY: usize = 256;
+/// Bounds one operation as a whole, however many requests it makes (see
+/// `REQUEST_TIMEOUT` in `lib.rs` for the bound on each request).
 const OP_TIMEOUT: Duration = Duration::from_secs(120);
 const STATS_SWEEP_CONCURRENCY: usize = 8;
 
@@ -184,7 +186,7 @@ fn convert_container(c: bollard::models::ContainerSummary) -> ContainerSummary {
     };
     let labels = c.labels.unwrap_or_default();
     let compose = labels
-        .get("com.docker.compose.project")
+        .get(COMPOSE_PROJECT_LABEL)
         .map(|project| ComposeLabels {
             project: project.clone(),
             service: labels
@@ -431,13 +433,6 @@ impl crate::recreate::Steps for DaemonSteps {
 }
 
 impl Engine {
-    pub fn ping(&self) -> EngineTask<R<()>> {
-        let (d, this) = (self.docker.clone(), self.clone());
-        spawn_op(self.target.host.clone(), async move {
-            d.ping().await.map(|_| ()).map_err(|e| this.err(e))
-        })
-    }
-
     pub fn system_capacity(&self) -> EngineTask<R<SystemCapacity>> {
         let (d, this) = (self.docker.clone(), self.clone());
         spawn_op(self.target.host.clone(), async move {
@@ -656,8 +651,8 @@ impl Engine {
     /// its settings, volumes and networks (see [`crate::recreate`]). A failed pull of
     /// an image that is newer locally (built or pulled since) still updates.
     ///
-    /// The replacement runs without an overall timeout (each request has the client's
-    /// own), so it is never dropped between stopping the old container and starting
+    /// The replacement runs without an overall timeout (each request still has the
+    /// client's `REQUEST_TIMEOUT`), so it is never dropped between stopping the old container and starting
     /// the new one; only the pull is bounded, by [`UPDATE_PULL_TIMEOUT`].
     pub fn update_container(&self, id: &str) -> EngineTask<R<UpdateOutcome>> {
         let (d, this, id) = (self.docker.clone(), self.clone(), id.to_owned());

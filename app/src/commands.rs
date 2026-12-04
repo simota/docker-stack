@@ -217,7 +217,7 @@ pub fn run_container(app: &Backend, form: &RunForm) -> R<()> {
         Op::Run(image),
         start,
         move |app, id: String| {
-            let short = id[..id.len().min(12)].to_owned();
+            let short = engine::short_id(&id).to_owned();
             state::notice(app, Notice::RunStarted { label, id: short });
         },
     )
