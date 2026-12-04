@@ -77,6 +77,10 @@ struct StderrSubscriber {
 }
 
 impl StderrSubscriber {
+    /// The level comes from `RUST_LOG`, which here takes a single level word
+    /// (`trace`, `debug`, `info`, `warn`, `error`, any case) for every target.
+    /// Anything else, including per-target directives such as `engine=debug`,
+    /// means `info`.
     fn from_env() -> Self {
         let max_level = match std::env::var("RUST_LOG")
             .ok()

@@ -800,7 +800,9 @@ pub fn skipped_settings(skipped: &[SkippedSetting]) -> Option<String> {
 }
 
 /// Whether Update can replace `c`: a compose project's containers are recreated by
-/// the stack (its Pull and Up), which keeps the project's own settings.
+/// the stack (its Pull and Up), which keeps the project's own settings. The engine
+/// refuses the same containers on its own (from their compose label, in
+/// `engine::recreate`); this decides only whether the UI offers Update.
 pub fn updatable(c: &Container) -> bool {
     c.compose.is_none()
 }
