@@ -967,7 +967,7 @@ impl DockerScreen {
         {
             let color = match slot {
                 model::Slot::Running => theme.success,
-                model::Slot::Paused => theme.warning,
+                model::Slot::Warn => theme.warning,
                 model::Slot::Idle => theme.outline,
             };
             self.tree

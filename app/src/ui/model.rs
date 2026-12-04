@@ -53,7 +53,8 @@ pub fn stoppable(c: &Container) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
     Running,
-    Paused,
+    /// Paused or restarting: up, but not serving as it should.
+    Warn,
     Idle,
 }
 
@@ -70,13 +71,13 @@ pub fn emblem_slots(containers: &[Container]) -> [Slot; 6] {
         .iter()
         .filter(|c| c.state == ContainerState::Running)
         .count();
-    let paused = containers
+    let unsettled = containers
         .iter()
         .filter(|c| matches!(c.state, ContainerState::Paused | ContainerState::Restarting))
         .count();
     let lit = share(running).max(usize::from(running > 0)).min(6);
-    let warn = if paused > 0 {
-        share(paused).max(1).min(6 - lit)
+    let warn = if unsettled > 0 {
+        share(unsettled).max(1).min(6 - lit)
     } else {
         0
     };
@@ -84,23 +85,10 @@ pub fn emblem_slots(containers: &[Container]) -> [Slot; 6] {
         if i < lit {
             *slot = Slot::Running;
         } else if i < lit + warn {
-            *slot = Slot::Paused;
+            *slot = Slot::Warn;
         }
     }
     slots
-}
-
-pub fn state_label(s: ContainerState) -> &'static str {
-    match s {
-        ContainerState::Created => "created",
-        ContainerState::Running => "running",
-        ContainerState::Paused => "paused",
-        ContainerState::Restarting => "restarting",
-        ContainerState::Exited => "exited",
-        ContainerState::Removing => "removing",
-        ContainerState::Dead => "dead",
-        ContainerState::Unknown => "unknown",
-    }
 }
 
 /// Applies a delta patch; stale revisions are ignored.
@@ -719,19 +707,19 @@ pub fn meters(u: &SystemUsage, t: Tr) -> [Meter; 3] {
     let (disk_pct, disk_frac) = meter_rate(u.disk_usage, u.disk_total);
     [
         Meter {
-            label: "CPU",
+            label: t.meter_cpu(),
             amount: cpu_amount,
             percent: cpu_pct,
             fraction: cpu_frac,
         },
         Meter {
-            label: "MEM",
+            label: t.meter_memory(),
             amount: byte_pair(u.mem_usage, u.mem_total),
             percent: mem_pct,
             fraction: mem_frac,
         },
         Meter {
-            label: "DISK",
+            label: t.meter_disk(),
             amount: byte_pair(u.disk_usage, u.disk_total),
             percent: disk_pct,
             fraction: disk_frac,
@@ -1256,10 +1244,7 @@ mod tests {
             [Running, Running, Running, Idle, Idle, Idle]
         );
         v[0].state = ContainerState::Paused;
-        assert_eq!(
-            emblem_slots(&v),
-            [Running, Running, Paused, Paused, Idle, Idle]
-        );
+        assert_eq!(emblem_slots(&v), [Running, Running, Warn, Warn, Idle, Idle]);
     }
 
     #[test]

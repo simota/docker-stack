@@ -46,19 +46,19 @@ fn actions_width(n: usize) -> f32 {
     n * ICON_BUTTON + (n - 1.0) * tokens::SPACE_1 + 2.0 * tokens::SPACE_3 + tokens::SPACE_3
 }
 
-/// What a row button does, for its tooltip (Docker's own verbs stay in English).
+/// What a row button does, for its tooltip.
 fn action_name(t: crate::ui::i18n::Tr, action: &str) -> String {
     match action {
         "logs" => t.tab_logs().to_owned(),
         "remove" => t.remove().to_owned(),
-        "start" => "Start".into(),
-        "stop" => "Stop".into(),
-        "pause" => "Pause".into(),
-        "resume" => "Resume".into(),
-        "restart" => "Restart".into(),
-        "kill" => "Kill".into(),
-        "exec" => "Exec".into(),
-        "inspect" => "Inspect".into(),
+        "start" => t.verb_start().to_owned(),
+        "stop" => t.verb_stop().to_owned(),
+        "pause" => t.verb_pause().to_owned(),
+        "resume" => t.verb_resume().to_owned(),
+        "restart" => t.verb_restart().to_owned(),
+        "kill" => t.verb_kill().to_owned(),
+        "exec" => t.verb_exec().to_owned(),
+        "inspect" => t.verb_inspect().to_owned(),
         "run" => t.run().to_owned(),
         other => other.into(),
     }
@@ -1205,7 +1205,7 @@ impl ContainersView {
                         return cx.confirm(
                             &t.compose_down_title(project),
                             t.compose_down_body(),
-                            "Down",
+                            t.verb_down(),
                             Act::Compose(project.clone(), ComposeCommand::Down),
                         );
                     }
@@ -1216,8 +1216,12 @@ impl ContainersView {
                         return self.refresh(cx);
                     }
                     "map" => {
-                        let map =
-                            stack_map::stack_map(project, &cx.snap.containers, &cx.snap.networks);
+                        let map = stack_map::stack_map(
+                            project,
+                            &cx.snap.containers,
+                            &cx.snap.networks,
+                            t,
+                        );
                         self.map = Some(MapSheet::open(cx.tree, t, project, &map));
                         return;
                     }
@@ -1374,12 +1378,12 @@ fn container_grid_row(row: &Row, cx: &Ctx, updates: &HashMap<String, Freshness>)
                 CellButton::new("map")
                     .label(t.network_map())
                     .height(GROUP_BUTTON),
-                compose("up", "Up", busy),
-                compose("start", "Start", busy),
-                compose("restart", "Restart", busy),
-                compose("stop", "Stop", busy),
-                compose("pull", "Pull", busy),
-                compose("down", "Down", busy),
+                compose("up", t.verb_up(), busy),
+                compose("start", t.verb_start(), busy),
+                compose("restart", t.verb_restart(), busy),
+                compose("stop", t.verb_stop(), busy),
+                compose("pull", t.verb_pull(), busy),
+                compose("down", t.verb_down(), busy),
             ];
             let tone = if *running == *total {
                 Tone::Success
@@ -1439,7 +1443,7 @@ fn container_grid_row(row: &Row, cx: &Ctx, updates: &HashMap<String, Freshness>)
             GridRow::new(
                 row.key(),
                 vec![
-                    model::state_label(c.state).to_owned(),
+                    t.container_state(c.state).to_owned(),
                     name,
                     c.image.clone(),
                     c.status.clone(),
@@ -1924,7 +1928,7 @@ impl Detail {
         let Some(c) = c else {
             return;
         };
-        let (text, tone) = (model::state_label(c.state), state_tone(c.state));
+        let (text, tone) = (cx.t.container_state(c.state), state_tone(c.state));
         cx.tree.update::<Tag, _>(self.state, |tag, ucx| {
             if tag.text() != text {
                 tag.set_text(ucx, text);
@@ -3319,11 +3323,11 @@ impl VolumesView {
         let body = if in_use > 0 {
             format!(
                 "{} {}",
-                t.remove_volume_body(),
+                t.remove_volumes_body(),
                 t.remove_volumes_in_use(in_use)
             )
         } else {
-            t.remove_volume_body().to_owned()
+            t.remove_volumes_body().to_owned()
         };
         cx.confirm(
             &t.remove_volumes_title(names.len()),
@@ -3370,7 +3374,7 @@ impl NetworksView {
                 TableColumn::new(t.col_usage(), 110.0)
                     .font_family(widgets::MONO)
                     .sort(ColumnSort::Text),
-                TableColumn::new("ID", 130.0)
+                TableColumn::new(t.col_id(), 130.0)
                     .font_family(widgets::MONO)
                     .sort(ColumnSort::Text),
                 List::actions_column(t, actions_width(2)),
@@ -3675,7 +3679,7 @@ impl SettingsView {
         let theme = cx.tree.insert(
             Some(row),
             SegmentedControl::new(
-                [t.theme_system(), t.theme_light(), t.theme_dark()],
+                [t.follow_system(), t.theme_light(), t.theme_dark()],
                 SegmentMode::SelectOne,
             )
             .with_selected(&[theme_index]),
@@ -3689,7 +3693,7 @@ impl SettingsView {
         let language = cx.tree.insert(
             Some(row),
             SegmentedControl::new(
-                [t.theme_system(), "English", "日本語"],
+                [t.follow_system(), "English", "日本語"],
                 SegmentMode::SelectOne,
             )
             .with_selected(&[lang_index]),
