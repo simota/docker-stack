@@ -6,8 +6,8 @@ use std::net::IpAddr;
 
 use engine::{ExecSpec, PublishedPort, RestartPolicy, RunSpec, VolumeMount};
 
-use crate::commands::{invalid, valid_name};
-use crate::dto::{ExecShell, RestartChoice, RunForm, UiError};
+use crate::commands::valid_name;
+use crate::dto::{ExecShell, Field, InputProblem, Refusal, RestartChoice, RunForm, UiError};
 
 type R<T> = Result<T, UiError>;
 
@@ -15,18 +15,19 @@ type R<T> = Result<T, UiError>;
 pub fn parse(form: &RunForm) -> R<RunSpec> {
     let image = form.image.trim();
     if image.is_empty() || image.chars().any(char::is_whitespace) {
-        return Err(invalid("Choose an image to run."));
+        return Err(UiError::refused(Refusal::NoImageToRun));
     }
-    let name = optional(&form.name)
-        .map(|n| valid_name(n).map_err(|e| prefixed("Name", e)))
-        .transpose()?;
-    let network = optional(&form.network)
-        .map(|n| valid_name(n).map_err(|e| prefixed("Network", e)))
-        .transpose()?;
+    let name_in = |field: Field, s: &str| {
+        optional(s)
+            .map(|n| valid_name(n).ok_or_else(|| UiError::input(field, InputProblem::BadName)))
+            .transpose()
+    };
+    let name = name_in(Field::Name, &form.name)?;
+    let network = name_in(Field::Network, &form.network)?;
     Ok(RunSpec {
         image: image.to_owned(),
         name,
-        cmd: parse_command(&form.command)?,
+        cmd: parse_command(&form.command).map_err(command_error)?,
         env: parse_env(&form.env)?,
         ports: parse_ports(&form.ports)?,
         volumes: parse_volumes(&form.volumes)?,
@@ -45,22 +46,22 @@ const DEFAULT_SHELL: &str = "if command -v bash >/dev/null 2>&1; then exec bash;
 
 /// The Exec tab's fields, or the first one that is wrong.
 pub fn parse_exec(shell: &ExecShell) -> R<ExecSpec> {
-    let mut cmd = parse_command(&shell.command).map_err(|e| prefixed("Command", e))?;
+    let mut cmd = parse_command(&shell.command).map_err(command_error)?;
     if cmd.is_empty() {
         cmd = vec!["sh".into(), "-c".into(), DEFAULT_SHELL.into()];
     }
-    let word = |field: &str, s: &str| -> R<Option<String>> {
+    let word = |field: Field, s: &str| -> R<Option<String>> {
         match optional(s) {
             Some(v) if v.chars().any(char::is_whitespace) => {
-                Err(invalid(format!("{field}: no spaces allowed.")))
+                Err(UiError::input(field, InputProblem::HasSpaces))
             }
             v => Ok(v.map(str::to_owned)),
         }
     };
     Ok(ExecSpec {
         cmd,
-        user: word("User", &shell.user)?,
-        working_dir: word("Working directory", &shell.working_dir)?,
+        user: word(Field::User, &shell.user)?,
+        working_dir: word(Field::WorkingDir, &shell.working_dir)?,
     })
 }
 
@@ -69,8 +70,20 @@ fn optional(s: &str) -> Option<&str> {
     (!s.is_empty()).then_some(s)
 }
 
-fn prefixed(field: &str, e: UiError) -> UiError {
-    invalid(format!("{field}: {}", e.message))
+fn command_error(problem: InputProblem) -> UiError {
+    UiError::input(Field::Command, problem)
+}
+
+fn ports_error(problem: InputProblem) -> UiError {
+    UiError::input(Field::Ports, problem)
+}
+
+fn volumes_error(problem: InputProblem) -> UiError {
+    UiError::input(Field::Volumes, problem)
+}
+
+fn env_error(problem: InputProblem) -> UiError {
+    UiError::input(Field::Environment, problem)
 }
 
 /// Entries separated by commas, spaces or new lines.
@@ -82,9 +95,10 @@ fn entries(s: &str) -> impl Iterator<Item = &str> {
 fn port_number(s: &str, entry: &str) -> R<u16> {
     match s.parse::<u16>() {
         Ok(n) if n > 0 => Ok(n),
-        _ => Err(invalid(format!(
-            "Ports: {entry}: {s:?} is not a port number (1-65535)."
-        ))),
+        _ => Err(ports_error(InputProblem::NotAPort {
+            entry: entry.to_owned(),
+            value: s.to_owned(),
+        })),
     }
 }
 
@@ -99,13 +113,15 @@ pub fn parse_ports(s: &str) -> R<Vec<PublishedPort>> {
                 None => (entry, "tcp".to_owned()),
             };
             if !matches!(protocol.as_str(), "tcp" | "udp" | "sctp") {
-                return Err(invalid(format!(
-                    "Ports: {entry}: the protocol must be tcp, udp or sctp."
-                )));
+                return Err(ports_error(InputProblem::BadProtocol {
+                    entry: entry.to_owned(),
+                }));
             }
             let (ip, rest) = if let Some(after) = spec.strip_prefix('[') {
                 let (ip, rest) = after.split_once("]:").ok_or_else(|| {
-                    invalid(format!("Ports: {entry}: expected [ip]:host:container."))
+                    ports_error(InputProblem::ExpectedBracketedIp {
+                        entry: entry.to_owned(),
+                    })
                 })?;
                 (Some(ip), rest)
             } else {
@@ -116,25 +132,28 @@ pub fn parse_ports(s: &str) -> R<Vec<PublishedPort>> {
                         (Some(ip), rest)
                     }
                     _ => {
-                        return Err(invalid(format!(
-                            "Ports: {entry}: put an IPv6 address in brackets, like [::1]:8080:80."
-                        )));
+                        return Err(ports_error(InputProblem::Ipv6NeedsBrackets {
+                            entry: entry.to_owned(),
+                        }));
                     }
                 }
             };
             let host_ip = ip
                 .map(|ip| {
                     ip.parse::<IpAddr>().map(|a| a.to_string()).map_err(|_| {
-                        invalid(format!("Ports: {entry}: {ip:?} is not an IP address."))
+                        ports_error(InputProblem::NotAnIp {
+                            entry: entry.to_owned(),
+                            ip: ip.to_owned(),
+                        })
                     })
                 })
                 .transpose()?;
             let (host, container) = match rest.split_once(':') {
                 Some((host, container)) => (Some(host), container),
                 None if host_ip.is_some() => {
-                    return Err(invalid(format!(
-                        "Ports: {entry}: expected ip:host:container."
-                    )));
+                    return Err(ports_error(InputProblem::ExpectedIpHostContainer {
+                        entry: entry.to_owned(),
+                    }));
                 }
                 None => (None, rest),
             };
@@ -161,14 +180,14 @@ pub fn parse_env(s: &str) -> R<Vec<String>> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|line| {
             let Some((key, _)) = line.split_once('=') else {
-                return Err(invalid(format!(
-                    "Environment: {line:?} needs a value, as KEY=VALUE."
-                )));
+                return Err(env_error(InputProblem::NoValue {
+                    line: line.to_owned(),
+                }));
             };
             if key.is_empty() || key.chars().any(char::is_whitespace) {
-                return Err(invalid(format!(
-                    "Environment: {line:?} needs a name without spaces before '='."
-                )));
+                return Err(env_error(InputProblem::NoKey {
+                    line: line.to_owned(),
+                }));
             }
             Ok(line.to_owned())
         })
@@ -184,35 +203,37 @@ pub fn parse_volumes(s: &str) -> R<Vec<VolumeMount>> {
             let drive = entry.as_bytes().get(1..3) == Some(b":\\".as_slice());
             let host_path = entry.starts_with(['/', '.', '~', '\\']) || drive;
             if host_path {
-                return Err(invalid(format!(
-                    "Volumes: {entry}: host paths cannot be mounted from the app; use a named volume."
-                )));
+                return Err(volumes_error(InputProblem::HostPath {
+                    entry: entry.to_owned(),
+                }));
             }
             let mut parts = entry.split(':');
+            let expected = || {
+                volumes_error(InputProblem::ExpectedVolumeTarget {
+                    entry: entry.to_owned(),
+                })
+            };
             let (Some(volume), Some(target)) = (parts.next(), parts.next()) else {
-                return Err(invalid(format!(
-                    "Volumes: {entry}: expected volume:/path/in/container."
-                )));
+                return Err(expected());
             };
             let read_only = match parts.next() {
                 None | Some("rw") => false,
                 Some("ro") => true,
                 Some(other) => {
-                    return Err(invalid(format!(
-                        "Volumes: {entry}: {other:?} is not ro or rw."
-                    )));
+                    return Err(volumes_error(InputProblem::BadMountMode {
+                        entry: entry.to_owned(),
+                        mode: other.to_owned(),
+                    }));
                 }
             };
             if parts.next().is_some() {
-                return Err(invalid(format!(
-                    "Volumes: {entry}: expected volume:/path/in/container[:ro]."
-                )));
+                return Err(expected());
             }
-            let volume = valid_name(volume).map_err(|e| prefixed("Volumes", e))?;
+            let volume = valid_name(volume).ok_or_else(|| volumes_error(InputProblem::BadName))?;
             if !target.starts_with('/') {
-                return Err(invalid(format!(
-                    "Volumes: {entry}: the path in the container must start with '/'."
-                )));
+                return Err(volumes_error(InputProblem::RelativeTarget {
+                    entry: entry.to_owned(),
+                }));
             }
             Ok(VolumeMount {
                 volume,
@@ -225,7 +246,7 @@ pub fn parse_volumes(s: &str) -> R<Vec<VolumeMount>> {
 
 /// Splits a command line into words as a POSIX shell does for quotes and backslashes
 /// (no variables, globs or pipes: the words go to the container as they are).
-pub fn parse_command(s: &str) -> R<Vec<String>> {
+pub fn parse_command(s: &str) -> Result<Vec<String>, InputProblem> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
@@ -244,7 +265,7 @@ pub fn parse_command(s: &str) -> R<Vec<String>> {
                     match chars.next() {
                         Some('\'') => break,
                         Some(c) => word.push(c),
-                        None => return Err(invalid("Command: a ' quote is not closed.")),
+                        None => return Err(InputProblem::UnclosedQuote('\'')),
                     }
                 }
             }
@@ -259,10 +280,10 @@ pub fn parse_command(s: &str) -> R<Vec<String>> {
                                 word.push('\\');
                                 word.push(c);
                             }
-                            None => return Err(invalid("Command: a \" quote is not closed.")),
+                            None => return Err(InputProblem::UnclosedQuote('"')),
                         },
                         Some(c) => word.push(c),
-                        None => return Err(invalid("Command: a \" quote is not closed.")),
+                        None => return Err(InputProblem::UnclosedQuote('"')),
                     }
                 }
             }
@@ -372,6 +393,15 @@ pub fn quote_command(words: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dto::Reason;
+
+    /// The field and problem an error names.
+    fn input(e: UiError) -> (Field, InputProblem) {
+        match e.reason {
+            Reason::App(Refusal::Input { field, problem }) => (field, problem),
+            other => panic!("not a field error: {other:?}"),
+        }
+    }
 
     fn port(ip: Option<&str>, host: Option<u16>, container: u16, proto: &str) -> PublishedPort {
         PublishedPort {
@@ -404,18 +434,64 @@ mod tests {
 
     #[test]
     fn ports_refuse_what_docker_would() {
-        for bad in [
-            "0:80",
-            "8080:70000",
-            "web:80",
-            "80/http",
-            "::1:8080:80",
-            "localhost:8080:80",
-            "[::1]8080:80",
-            "1.2.3.4:80",
+        let entry = |s: &str| s.to_owned();
+        for (bad, problem) in [
+            (
+                "0:80",
+                InputProblem::NotAPort {
+                    entry: entry("0:80"),
+                    value: "0".into(),
+                },
+            ),
+            (
+                "8080:70000",
+                InputProblem::NotAPort {
+                    entry: entry("8080:70000"),
+                    value: "70000".into(),
+                },
+            ),
+            (
+                "web:80",
+                InputProblem::NotAPort {
+                    entry: entry("web:80"),
+                    value: "web".into(),
+                },
+            ),
+            (
+                "80/http",
+                InputProblem::BadProtocol {
+                    entry: entry("80/http"),
+                },
+            ),
+            (
+                "::1:8080:80",
+                InputProblem::Ipv6NeedsBrackets {
+                    entry: entry("::1:8080:80"),
+                },
+            ),
+            (
+                "localhost:8080:80",
+                InputProblem::NotAnIp {
+                    entry: entry("localhost:8080:80"),
+                    ip: "localhost".into(),
+                },
+            ),
+            (
+                "[::1]8080:80",
+                InputProblem::ExpectedBracketedIp {
+                    entry: entry("[::1]8080:80"),
+                },
+            ),
+            (
+                "1.2.3.4:80",
+                InputProblem::NotAPort {
+                    entry: entry("1.2.3.4:80"),
+                    value: "1.2.3.4".into(),
+                },
+            ),
         ] {
             let e = parse_ports(bad).unwrap_err();
-            assert!(e.message.starts_with("Ports:"), "{bad}: {}", e.message);
+            assert_eq!(input(e), (Field::Ports, problem), "{bad}");
         }
     }
 
@@ -423,9 +499,28 @@ mod tests {
     fn env_takes_key_value_lines_and_skips_comments() {
         let env = parse_env("A=1\n\n# note\n  URL=http://x/?a=b  \nEMPTY=\n").unwrap();
         assert_eq!(env, ["A=1", "URL=http://x/?a=b", "EMPTY="]);
-        assert!(parse_env("HOME").is_err());
-        assert!(parse_env("=1").is_err());
-        assert!(parse_env("MY KEY=1").is_err());
+        let no_key = |line: &str| {
+            (
+                Field::Environment,
+                InputProblem::NoKey {
+                    line: line.to_owned(),
+                },
+            )
+        };
+        assert_eq!(
+            input(parse_env("HOME").unwrap_err()),
+            (
+                Field::Environment,
+                InputProblem::NoValue {
+                    line: "HOME".into()
+                }
+            )
+        );
+        assert_eq!(input(parse_env("=1").unwrap_err()), no_key("=1"));
+        assert_eq!(
+            input(parse_env("MY KEY=1").unwrap_err()),
+            no_key("MY KEY=1")
+        );
     }
 
     #[test]
@@ -459,16 +554,49 @@ mod tests {
             "\\\\srv\\x:/x",
         ] {
             let e = parse_volumes(host).unwrap_err();
-            assert!(e.message.contains("host paths"), "{host}: {}", e.message);
+            let entry = host.to_owned();
+            assert_eq!(
+                input(e),
+                (Field::Volumes, InputProblem::HostPath { entry }),
+                "{host}"
+            );
         }
-        for bad in [
-            "data",
-            "data:rel/path",
-            "data:/x:rx",
-            "data:/x:ro:z",
-            "my vol:/x",
+        let entry = |s: &str| s.to_owned();
+        for (bad, problem) in [
+            (
+                "data",
+                InputProblem::ExpectedVolumeTarget {
+                    entry: entry("data"),
+                },
+            ),
+            (
+                "data:rel/path",
+                InputProblem::RelativeTarget {
+                    entry: entry("data:rel/path"),
+                },
+            ),
+            (
+                "data:/x:rx",
+                InputProblem::BadMountMode {
+                    entry: entry("data:/x:rx"),
+                    mode: "rx".into(),
+                },
+            ),
+            (
+                "data:/x:ro:z",
+                InputProblem::ExpectedVolumeTarget {
+                    entry: entry("data:/x:ro:z"),
+                },
+            ),
+            // Entries split at spaces, so `my` is an entry of its own.
+            (
+                "my vol:/x",
+                InputProblem::ExpectedVolumeTarget { entry: entry("my") },
+            ),
+            ("bad!vol:/x", InputProblem::BadName),
         ] {
-            assert!(parse_volumes(bad).is_err(), "{bad}");
+            let e = parse_volumes(bad).unwrap_err();
+            assert_eq!(input(e), (Field::Volumes, problem), "{bad}");
         }
     }
 
@@ -492,11 +620,22 @@ mod tests {
         let bad = |f: fn(&mut ExecShell)| {
             let mut shell = ExecShell::default();
             f(&mut shell);
-            parse_exec(&shell).unwrap_err().message
+            input(parse_exec(&shell).unwrap_err())
         };
-        assert!(bad(|s| s.command = "sh -c 'open".into()).starts_with("Command: "));
-        assert!(bad(|s| s.user = "a b".into()).starts_with("User: "));
-        assert!(bad(|s| s.working_dir = "/a b".into()).starts_with("Working directory: "));
+        // The command's own error names the field once (it used to read
+        // "Command: Command: ...").
+        assert_eq!(
+            bad(|s| s.command = "sh -c 'open".into()),
+            (Field::Command, InputProblem::UnclosedQuote('\''))
+        );
+        assert_eq!(
+            bad(|s| s.user = "a b".into()),
+            (Field::User, InputProblem::HasSpaces)
+        );
+        assert_eq!(
+            bad(|s| s.working_dir = "/a b".into()),
+            (Field::WorkingDir, InputProblem::HasSpaces)
+        );
     }
 
     #[test]
@@ -510,8 +649,14 @@ mod tests {
             ["echo", r#"a "b" \n"#, "c d", "", "x"]
         );
         assert_eq!(parse_command("   ").unwrap(), Vec::<String>::new());
-        assert!(parse_command("echo 'open").is_err());
-        assert!(parse_command("echo \"open").is_err());
+        assert_eq!(
+            parse_command("echo 'open"),
+            Err(InputProblem::UnclosedQuote('\''))
+        );
+        assert_eq!(
+            parse_command("echo \"open"),
+            Err(InputProblem::UnclosedQuote('"'))
+        );
     }
 
     #[test]
@@ -541,18 +686,21 @@ mod tests {
         assert_eq!((plain.name, plain.network), (None, None));
         assert_eq!(plain.restart, RestartPolicy::No);
 
-        assert!(form(|f| f.image = " ".into()).is_err());
-        assert!(
-            form(|f| f.name = "-x".into())
-                .unwrap_err()
-                .message
-                .starts_with("Name:")
+        assert_eq!(
+            form(|f| f.image = " ".into()).unwrap_err().reason,
+            Reason::App(Refusal::NoImageToRun)
         );
-        assert!(
-            form(|f| f.network = "a/b".into())
-                .unwrap_err()
-                .message
-                .starts_with("Network:")
+        assert_eq!(
+            input(form(|f| f.name = "-x".into()).unwrap_err()),
+            (Field::Name, InputProblem::BadName)
+        );
+        assert_eq!(
+            input(form(|f| f.network = "a/b".into()).unwrap_err()),
+            (Field::Network, InputProblem::BadName)
+        );
+        assert_eq!(
+            input(form(|f| f.command = "echo \"x".into()).unwrap_err()),
+            (Field::Command, InputProblem::UnclosedQuote('"'))
         );
     }
 

@@ -539,7 +539,7 @@ impl Ctx<'_> {
 
     pub fn attempt(&mut self, result: Result<(), crate::dto::UiError>) {
         if let Err(e) = result {
-            self.toast(e.message);
+            self.toast(self.t.error(&e));
         }
     }
 
@@ -1136,7 +1136,7 @@ impl DockerScreen {
         self.backend.spawn(async move {
             match commands::set_config(backend.clone(), value).await {
                 Ok(saved) => backend.send(UiEvent::Config(saved)),
-                Err(e) => backend.send(UiEvent::Notice(crate::dto::Notice::Error(e.message))),
+                Err(e) => backend.send(UiEvent::Notice(crate::dto::Notice::Error(e))),
             };
         });
     }
@@ -1387,9 +1387,7 @@ impl DockerScreen {
                 b.spawn(async move {
                     match commands::use_context(backend.clone(), name).await {
                         Ok(saved) => backend.send(UiEvent::Config(saved)),
-                        Err(e) => {
-                            backend.send(UiEvent::Notice(crate::dto::Notice::Error(e.message)))
-                        }
+                        Err(e) => backend.send(UiEvent::Notice(crate::dto::Notice::Error(e))),
                     };
                 });
                 Ok(())
@@ -1400,7 +1398,7 @@ impl DockerScreen {
             }
         };
         if let Err(e) = result {
-            Toast::new(e.message).show(&mut self.tree);
+            Toast::new(self.t().error(&e)).show(&mut self.tree);
         }
     }
 
@@ -1458,7 +1456,7 @@ impl DockerScreen {
                     }
                     Err(e) => {
                         self.context_wanted = false;
-                        Toast::new(e.message).show(&mut self.tree);
+                        Toast::new(self.t().error(&e)).show(&mut self.tree);
                     }
                 },
                 other => {
@@ -1590,7 +1588,7 @@ impl Screen for DockerScreen {
             }
             if src == self.banner.start {
                 if let Err(e) = commands::start_daemon(&self.backend) {
-                    Toast::new(e.message).show(&mut self.tree);
+                    Toast::new(self.t().error(&e)).show(&mut self.tree);
                 }
                 return;
             }

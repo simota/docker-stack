@@ -28,7 +28,7 @@ use crate::commands;
 use crate::config::{LOG_LINES_MAX, LOG_LINES_MIN, LanguagePref, ThemePref};
 use crate::dto::{
     ComposeCommand, ConnState, Container, ContainerAction, ContainerState, ExecOutput, ExecShell,
-    Freshness, InspectKind, LogStream, OpKey, PruneKind, RestartChoice, RunForm, RunResult,
+    Freshness, InspectKind, LogEnd, LogStream, OpKey, PruneKind, RestartChoice, RunForm, RunResult,
     RunTemplate, StatsEvent, UiError, UpdateCheck,
 };
 use crate::run_spec;
@@ -866,7 +866,7 @@ impl ContainersView {
     fn open_template(&mut self, result: Result<RunTemplate, UiError>, cx: &mut Ctx) {
         let template = match result {
             Ok(template) => template,
-            Err(e) => return cx.toast(e.message),
+            Err(e) => return cx.toast(cx.t.error(&e)),
         };
         self.table.clear_selection(cx.tree);
         self.refresh(cx);
@@ -929,7 +929,7 @@ impl ContainersView {
                     .map(|c| (c.container, c.freshness))
                     .collect();
             }
-            Err(e) => cx.toast(e.message),
+            Err(e) => cx.toast(cx.t.error(&e)),
         }
         self.refresh(cx);
     }
@@ -994,11 +994,7 @@ impl ContainersView {
             return;
         };
         cx.show(self.compose.root, true);
-        let status = match &run.result {
-            RunResult::Running => t.compose_running().to_owned(),
-            RunResult::Ok => t.compose_done().to_owned(),
-            RunResult::Failed { message } => message.clone(),
-        };
+        let status = t.compose_result(&run.result);
         let running = run.result == RunResult::Running;
         cx.set_label(
             self.compose.title,
@@ -1792,7 +1788,7 @@ impl Detail {
         }
         let shell = self.exec.fields(cx.tree);
         if let Err(e) = run_spec::parse_exec(&shell) {
-            return cx.toast(e.message);
+            return cx.toast(cx.t.error(&e));
         }
         match self.exec.shells.remove(&id) {
             // One start at a time per container.
@@ -1988,7 +1984,7 @@ impl Detail {
                 );
                 match commands::subscribe_logs(cx.backend, id) {
                     Ok(sub) => self.log_sub = Some(sub),
-                    Err(e) => cx.toast(e.message),
+                    Err(e) => cx.toast(cx.t.error(&e)),
                 }
             }
             Tab::Inspect => {
@@ -2036,7 +2032,7 @@ impl Detail {
                 if self.running {
                     match commands::subscribe_stats(cx.backend, id) {
                         Ok(sub) => self.stats_sub = Some(sub),
-                        Err(e) => cx.toast(e.message),
+                        Err(e) => cx.toast(cx.t.error(&e)),
                     }
                 } else {
                     cx.set_label(note, t.stats_ended());
@@ -2153,6 +2149,10 @@ impl Detail {
                     self.logs.push(chunk.stream, &chunk.text);
                 }
                 if let Some(end) = batch.ended {
+                    let end = match end {
+                        LogEnd::Stopped => cx.t.logs_ended().to_owned(),
+                        LogEnd::Failed(e) => cx.t.error(&e),
+                    };
                     self.logs
                         .push(LogStream::Console, &format!("\n— {end} —\n"));
                     self.log_sub = None;
@@ -2224,7 +2224,7 @@ impl Detail {
                             cx.tree.set_focus(Some(term));
                         }
                     }
-                    Err(e) => shell.ended = Some(format!("{}: {}", t.exec_failed(), e.message)),
+                    Err(e) => shell.ended = Some(format!("{}: {}", t.exec_failed(), t.error(&e))),
                 }
                 self.sync_exec(cx);
             }
@@ -2259,8 +2259,9 @@ impl Detail {
                     }
                     Err(e) => {
                         if let Some(v) = self.inspect_text {
+                            let shown = cx.t.error(&e);
                             cx.tree
-                                .update::<TextView, _>(v, |v, ucx| v.set_text(ucx, e.message));
+                                .update::<TextView, _>(v, |v, ucx| v.set_text(ucx, shown));
                         }
                     }
                 }
@@ -2587,7 +2588,7 @@ impl InspectPane {
     /// Shows the engine's reply for `id`, if the pane still shows it.
     fn show(&self, id: &str, result: Result<String, UiError>, cx: &mut Ctx) {
         if self.inspecting.as_deref() == Some(id) {
-            let shown = result.unwrap_or_else(|e| e.message);
+            let shown = result.unwrap_or_else(|e| cx.t.error(&e));
             cx.tree
                 .update::<TextView, _>(self.text, |v, ucx| v.set_text(ucx, shown));
         }
@@ -2797,7 +2798,7 @@ impl RunPane {
         let form = self.form(cx.tree);
         match commands::run_container(cx.backend, &form) {
             Ok(()) => self.hide(cx),
-            Err(e) => cx.toast(e.message),
+            Err(e) => cx.toast(cx.t.error(&e)),
         }
         true
     }
@@ -2918,7 +2919,8 @@ impl ImagesView {
                 let pct = p
                     .fraction
                     .map_or(String::new(), |f| format!(" {:.0}%", f * 100.0));
-                format!("{}{pct} — {}", t.pulling(&p.reference), p.status)
+                let status = p.status.as_deref().unwrap_or(t.pull_starting());
+                format!("{}{pct} — {status}", t.pulling(&p.reference))
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -2967,7 +2969,7 @@ impl ImagesView {
                     cx.tree
                         .update::<TextField, _>(self.reference, |f, ucx| f.set_text(ucx, ""));
                 }
-                Err(e) => cx.toast(e.message),
+                Err(e) => cx.toast(cx.t.error(&e)),
             }
             return;
         }
@@ -3226,7 +3228,7 @@ impl VolumesView {
                     cx.tree
                         .update::<TextField, _>(self.name, |f, ucx| f.set_text(ucx, ""));
                 }
-                Err(e) => cx.toast(e.message),
+                Err(e) => cx.toast(cx.t.error(&e)),
             }
             return;
         }
@@ -3487,7 +3489,7 @@ impl NetworksView {
                     cx.tree
                         .update::<TextField, _>(self.name, |f, ucx| f.set_text(ucx, ""));
                 }
-                Err(e) => cx.toast(e.message),
+                Err(e) => cx.toast(cx.t.error(&e)),
             }
             return;
         }
@@ -4057,10 +4059,7 @@ mod tests {
                 }
             } else {
                 crate::dto::ConnState::Reconnecting {
-                    error: crate::dto::UiError {
-                        kind: crate::dto::UiErrorKind::Transport,
-                        message: "lost".into(),
-                    },
+                    error: crate::dto::UiError::text(crate::dto::UiErrorKind::Transport, "lost"),
                     retry_in: 1,
                 }
             };
@@ -4658,10 +4657,7 @@ mod tests {
 
         // A request that failed leaves the side as it is.
         view.open_template(
-            Err(UiError {
-                kind: crate::dto::UiErrorKind::Local,
-                message: "gone".into(),
-            }),
+            Err(UiError::text(crate::dto::UiErrorKind::Local, "gone")),
             &mut f.cx(),
         );
         assert!(!f.tree.is_hidden(view.run_pane.root));
@@ -4733,10 +4729,7 @@ mod tests {
         f.alerts.clear();
 
         view.show_update_checks(
-            Err(UiError {
-                kind: crate::dto::UiErrorKind::Transport,
-                message: "gone".into(),
-            }),
+            Err(UiError::text(crate::dto::UiErrorKind::Transport, "gone")),
             &mut f.cx(),
         );
         assert_eq!(note(&view, "c1").as_deref(), Some(t.update_available()));

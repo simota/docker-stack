@@ -1,9 +1,13 @@
 //! UI strings in English and Japanese. Docker terms (Container, Image, Volume, Network,
 //! Prune, Inspect, Exec, compose up/down, ...) stay in their CLI form. Error text from the
-//! engine or the daemon is shown as it comes, inside a sentence worded here.
+//! engine or the daemon is shown as it comes, inside a sentence worded here; errors the
+//! app raises itself ([`Refusal`]) are worded here in full ([`Tr::error`]).
 
 use crate::config::LanguagePref;
-use crate::dto::{CleanupStep, ContainerAction, Op, PruneKind};
+use crate::dto::{
+    CleanupStep, ContainerAction, Field, InputProblem, Op, OpKey, PruneKind, Reason, Refusal,
+    RunResult, UiError,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -122,6 +126,9 @@ fixed! {
     compose_missing: "docker compose not found", "docker compose が見つかりません";
     compose_running: "running…", "実行中…";
     compose_done: "done", "完了";
+    compose_cancelled: "Cancelled.", "キャンセルしました。";
+    compose_interrupted: "Interrupted by reconnect.", "再接続のため中断しました。";
+    compose_ended_unexpectedly: "The compose command ended unexpectedly.", "compose コマンドが予期せず終了しました。";
 
     tab_logs: "Logs", "ログ";
     tab_inspect: "Inspect", "Inspect";
@@ -130,6 +137,8 @@ fixed! {
     start_to_exec: "Start the container to open a shell.", "シェルを開くにはコンテナを起動してください。";
     waiting_stats: "Waiting for stats…", "統計を待っています…";
     stats_ended: "Stats stream ended (container stopped).", "統計のストリームが終了しました（コンテナが停止しました）。";
+    logs_ended: "Log stream ended (container stopped).", "ログのストリームが終了しました（コンテナが停止しました）。";
+    pull_starting: "Starting…", "開始しています…";
     stat_cpu: "CPU", "CPU";
     stat_memory: "Memory", "メモリ";
     stat_network: "Network I/O", "ネットワーク I/O";
@@ -263,6 +272,189 @@ impl Tr {
         match self.0 {
             Lang::En => en,
             Lang::Ja => ja,
+        }
+    }
+
+    /// An error, worded for people: the app's own reasons in full, outside text as it
+    /// comes.
+    pub fn error(self, e: &UiError) -> String {
+        match &e.reason {
+            Reason::Text(text) => text.clone(),
+            Reason::App(refusal) => self.refusal(refusal),
+        }
+    }
+    fn refusal(self, r: &Refusal) -> String {
+        let pick = |en: String, ja: String| self.pick(en, ja);
+        match r {
+            Refusal::NotConnected => pick(
+                "Not connected to Docker Engine.".into(),
+                "Docker Engine に接続していません。".into(),
+            ),
+            Refusal::Busy(key) => self.busy(key),
+            Refusal::AlreadyPulling(r) => pick(
+                format!("{r} is already being pulled."),
+                format!("{r} はすでに Pull 中です。"),
+            ),
+            Refusal::AlreadyStartingDaemon(label) => pick(
+                format!("{label} is already starting."),
+                format!("{label} はすでに起動中です。"),
+            ),
+            Refusal::CannotStartDaemon { host } => pick(
+                format!("Docker Stack cannot start the daemon behind {host}."),
+                format!("Docker Stack は {host} のデーモンを起動できません。"),
+            ),
+            Refusal::NoComposeRun(p) => pick(
+                format!("No compose command is running for {p}."),
+                format!("{p} で実行中の compose コマンドはありません。"),
+            ),
+            Refusal::UnknownComposeProject(p) => pick(
+                format!("No container belongs to the compose project {p}."),
+                format!("compose プロジェクト {p} のコンテナが見つかりません。"),
+            ),
+            Refusal::ExecEnded => pick(
+                "The exec session has ended.".into(),
+                "exec セッションは終了しています。".into(),
+            ),
+            Refusal::UnknownContext(n) => pick(
+                format!("Unknown Docker context {n}."),
+                format!("Docker context {n} が見つかりません。"),
+            ),
+            Refusal::UnsupportedContext { name, host } => pick(
+                format!("Context {name} ({host}) uses a transport the app cannot connect to."),
+                format!("context {name}（{host}）はアプリが接続できない方式を使っています。"),
+            ),
+            Refusal::ContextsUnavailable(e) => pick(
+                format!("Could not read the Docker contexts: {e}"),
+                format!("Docker context を読み込めませんでした: {e}"),
+            ),
+            Refusal::SettingsNotSaved(e) => pick(
+                format!("Could not save settings: {e}"),
+                format!("設定を保存できませんでした: {e}"),
+            ),
+            Refusal::BadName => self.name_rules(),
+            Refusal::NothingToCleanUp => pick(
+                "Select at least one item to clean up.".into(),
+                "一括削除する項目を 1 つ以上選んでください。".into(),
+            ),
+            Refusal::BadImageReference => pick(
+                "Enter an image reference such as nginx:1.27.".into(),
+                "nginx:1.27 のようなイメージ名を入力してください。".into(),
+            ),
+            Refusal::NoImageToRun => pick(
+                "Choose an image to run.".into(),
+                "実行するイメージを選んでください。".into(),
+            ),
+            Refusal::Input { field, problem } => {
+                format!(
+                    "{}: {}",
+                    self.field_name(*field),
+                    self.input_problem(problem)
+                )
+            }
+        }
+    }
+    fn busy(self, key: &OpKey) -> String {
+        match key {
+            OpKey::Compose(p) => self.pick(
+                format!("A compose command for {p} is already running."),
+                format!("{p} の compose コマンドはすでに実行中です。"),
+            ),
+            OpKey::Prune => self.pick(
+                "A prune or clean up is already running.".into(),
+                "Prune または一括削除をすでに実行中です。".into(),
+            ),
+            _ => self.pick(
+                "An operation on this item is already in progress.".into(),
+                "この項目の操作をすでに実行中です。".into(),
+            ),
+        }
+    }
+    fn name_rules(self) -> String {
+        self.pick(
+            "Names must start with a letter or digit and use only letters, digits, '_', '.' or '-'.".into(),
+            "名前は英数字で始め、英数字と '_'、'.'、'-' だけを使ってください。".into(),
+        )
+    }
+    fn field_name(self, field: Field) -> &'static str {
+        match field {
+            Field::Name => self.run_name_label(),
+            Field::Command => self.run_command_label(),
+            Field::Ports => self.run_ports_label(),
+            Field::Volumes => self.run_volumes_label(),
+            Field::Network => self.run_network_label(),
+            Field::Environment => self.run_env_label(),
+            Field::User => self.exec_user(),
+            Field::WorkingDir => self.exec_working_dir(),
+        }
+    }
+    fn input_problem(self, p: &InputProblem) -> String {
+        use InputProblem as P;
+        match p {
+            P::BadName => self.name_rules(),
+            P::HasSpaces => self.pick("no spaces allowed.".into(), "空白は使えません。".into()),
+            P::UnclosedQuote(q) => self.pick(
+                format!("a {q} quote is not closed."),
+                format!("{q} の引用符が閉じていません。"),
+            ),
+            P::BadProtocol { entry } => self.pick(
+                format!("{entry}: the protocol must be tcp, udp or sctp."),
+                format!("{entry}: プロトコルは tcp、udp、sctp のいずれかです。"),
+            ),
+            P::ExpectedBracketedIp { entry } => self.pick(
+                format!("{entry}: expected [ip]:host:container."),
+                format!("{entry}: [ip]:host:container の形で入力してください。"),
+            ),
+            P::Ipv6NeedsBrackets { entry } => self.pick(
+                format!("{entry}: put an IPv6 address in brackets, like [::1]:8080:80."),
+                format!("{entry}: IPv6 アドレスは [::1]:8080:80 のように角かっこで囲んでください。"),
+            ),
+            P::NotAnIp { entry, ip } => self.pick(
+                format!("{entry}: \"{ip}\" is not an IP address."),
+                format!("{entry}: 「{ip}」は IP アドレスではありません。"),
+            ),
+            P::ExpectedIpHostContainer { entry } => self.pick(
+                format!("{entry}: expected ip:host:container."),
+                format!("{entry}: ip:host:container の形で入力してください。"),
+            ),
+            P::NotAPort { entry, value } => self.pick(
+                format!("{entry}: \"{value}\" is not a port number (1-65535)."),
+                format!("{entry}: 「{value}」はポート番号（1〜65535）ではありません。"),
+            ),
+            P::NoValue { line } => self.pick(
+                format!("\"{line}\" needs a value, as KEY=VALUE."),
+                format!("「{line}」には KEY=VALUE の形で値が必要です。"),
+            ),
+            P::NoKey { line } => self.pick(
+                format!("\"{line}\" needs a name without spaces before '='."),
+                format!("「{line}」は '=' の前に空白のない名前が必要です。"),
+            ),
+            P::HostPath { entry } => self.pick(
+                format!("{entry}: host paths cannot be mounted from the app; use a named volume."),
+                format!("{entry}: ホストのパスはアプリからマウントできません。名前付きボリュームを使ってください。"),
+            ),
+            P::ExpectedVolumeTarget { entry } => self.pick(
+                format!("{entry}: expected volume:/path/in/container[:ro]."),
+                format!("{entry}: volume:/コンテナ内のパス[:ro] の形で入力してください。"),
+            ),
+            P::BadMountMode { entry, mode } => self.pick(
+                format!("{entry}: \"{mode}\" is not ro or rw."),
+                format!("{entry}: 「{mode}」は ro でも rw でもありません。"),
+            ),
+            P::RelativeTarget { entry } => self.pick(
+                format!("{entry}: the path in the container must start with '/'."),
+                format!("{entry}: コンテナ内のパスは '/' で始めてください。"),
+            ),
+        }
+    }
+    /// The state of a compose run, as its card shows it.
+    pub fn compose_result(self, result: &RunResult) -> String {
+        match result {
+            RunResult::Running => self.compose_running().into(),
+            RunResult::Ok => self.compose_done().into(),
+            RunResult::Failed(text) => text.clone(),
+            RunResult::Cancelled => self.compose_cancelled().into(),
+            RunResult::Interrupted => self.compose_interrupted().into(),
+            RunResult::EndedUnexpectedly => self.compose_ended_unexpectedly().into(),
         }
     }
 
@@ -888,6 +1080,200 @@ mod tests {
             Tr(Lang::En).update_check_result(1, 0),
             "1 container has a newer image"
         );
+    }
+
+    /// One of each refusal, each with the values its wording must show.
+    fn refusals() -> Vec<(Refusal, Vec<&'static str>)> {
+        let e = |s: &str| s.to_owned();
+        let input = |field, problem| Refusal::Input { field, problem };
+        vec![
+            (Refusal::NotConnected, vec![]),
+            (Refusal::Busy(OpKey::Container(e("abc"))), vec![]),
+            (Refusal::Busy(OpKey::Compose(e("shop"))), vec!["shop"]),
+            (Refusal::Busy(OpKey::Prune), vec![]),
+            (Refusal::AlreadyPulling(e("nginx:1")), vec!["nginx:1"]),
+            (Refusal::AlreadyStartingDaemon(e("Docker")), vec!["Docker"]),
+            (
+                Refusal::CannotStartDaemon { host: e("tcp://h") },
+                vec!["tcp://h"],
+            ),
+            (Refusal::NoComposeRun(e("shop")), vec!["shop"]),
+            (Refusal::UnknownComposeProject(e("shop")), vec!["shop"]),
+            (Refusal::ExecEnded, vec![]),
+            (Refusal::UnknownContext(e("prod")), vec!["prod"]),
+            (
+                Refusal::UnsupportedContext {
+                    name: e("box"),
+                    host: e("ssh://h"),
+                },
+                vec!["box", "ssh://h"],
+            ),
+            (Refusal::ContextsUnavailable(e("io")), vec!["io"]),
+            (Refusal::SettingsNotSaved(e("disk full")), vec!["disk full"]),
+            (Refusal::BadName, vec![]),
+            (Refusal::NothingToCleanUp, vec![]),
+            (Refusal::BadImageReference, vec![]),
+            (Refusal::NoImageToRun, vec![]),
+            (input(Field::Name, InputProblem::BadName), vec![]),
+            (input(Field::User, InputProblem::HasSpaces), vec![]),
+            (
+                input(Field::Command, InputProblem::UnclosedQuote('"')),
+                vec!["\""],
+            ),
+            (
+                input(Field::Ports, InputProblem::BadProtocol { entry: e("80/x") }),
+                vec!["80/x"],
+            ),
+            (
+                input(
+                    Field::Ports,
+                    InputProblem::ExpectedBracketedIp {
+                        entry: e("[::1]80"),
+                    },
+                ),
+                vec!["[::1]80"],
+            ),
+            (
+                input(
+                    Field::Ports,
+                    InputProblem::Ipv6NeedsBrackets {
+                        entry: e("::1:80:80"),
+                    },
+                ),
+                vec!["::1:80:80"],
+            ),
+            (
+                input(
+                    Field::Ports,
+                    InputProblem::NotAnIp {
+                        entry: e("h:1:2"),
+                        ip: e("h"),
+                    },
+                ),
+                vec!["h:1:2"],
+            ),
+            (
+                input(
+                    Field::Ports,
+                    InputProblem::ExpectedIpHostContainer {
+                        entry: e("1.2.3.4:"),
+                    },
+                ),
+                vec!["1.2.3.4:"],
+            ),
+            (
+                input(
+                    Field::Ports,
+                    InputProblem::NotAPort {
+                        entry: e("0:80"),
+                        value: e("0"),
+                    },
+                ),
+                vec!["0:80"],
+            ),
+            (
+                input(
+                    Field::Environment,
+                    InputProblem::NoValue { line: e("HOME") },
+                ),
+                vec!["HOME"],
+            ),
+            (
+                input(Field::Environment, InputProblem::NoKey { line: e("=1") }),
+                vec!["=1"],
+            ),
+            (
+                input(
+                    Field::Volumes,
+                    InputProblem::HostPath {
+                        entry: e("/etc:/x"),
+                    },
+                ),
+                vec!["/etc:/x"],
+            ),
+            (
+                input(
+                    Field::Volumes,
+                    InputProblem::ExpectedVolumeTarget { entry: e("data") },
+                ),
+                vec!["data"],
+            ),
+            (
+                input(
+                    Field::Volumes,
+                    InputProblem::BadMountMode {
+                        entry: e("d:/x:rx"),
+                        mode: e("rx"),
+                    },
+                ),
+                vec!["d:/x:rx", "rx"],
+            ),
+            (
+                input(
+                    Field::Volumes,
+                    InputProblem::RelativeTarget { entry: e("d:x") },
+                ),
+                vec!["d:x"],
+            ),
+            (input(Field::WorkingDir, InputProblem::HasSpaces), vec![]),
+            (input(Field::Network, InputProblem::BadName), vec![]),
+        ]
+    }
+
+    /// The app's own errors are worded in both languages, naming what they are about.
+    #[test]
+    fn every_refusal_is_worded_in_both_languages() {
+        for (refusal, shown) in refusals() {
+            let error = UiError::refused(refusal.clone());
+            let en = Tr(Lang::En).error(&error);
+            let ja = Tr(Lang::Ja).error(&error);
+            assert_ne!(en, ja, "{refusal:?} is not translated");
+            for text in [&en, &ja] {
+                for value in &shown {
+                    assert!(text.contains(value), "{refusal:?}: {text} omits {value}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_field_error_names_its_field_once_in_the_ui_language() {
+        let error = UiError::input(Field::Command, InputProblem::UnclosedQuote('\''));
+        assert_eq!(
+            Tr(Lang::En).error(&error),
+            "Command: a ' quote is not closed."
+        );
+        assert_eq!(
+            Tr(Lang::Ja).error(&error),
+            "コマンド: ' の引用符が閉じていません。"
+        );
+    }
+
+    #[test]
+    fn outside_text_is_shown_as_it_comes() {
+        let error = UiError::text(crate::dto::UiErrorKind::Daemon, "no such image");
+        for t in [Tr(Lang::En), Tr(Lang::Ja)] {
+            assert_eq!(t.error(&error), "no such image");
+        }
+    }
+
+    #[test]
+    fn compose_results_the_app_sets_are_translated() {
+        for result in [
+            RunResult::Running,
+            RunResult::Ok,
+            RunResult::Cancelled,
+            RunResult::Interrupted,
+            RunResult::EndedUnexpectedly,
+        ] {
+            assert_ne!(
+                Tr(Lang::En).compose_result(&result),
+                Tr(Lang::Ja).compose_result(&result),
+                "{result:?}"
+            );
+        }
+        let failed = RunResult::Failed("exit status 1".into());
+        assert_eq!(Tr(Lang::Ja).compose_result(&failed), "exit status 1");
     }
 
     #[test]

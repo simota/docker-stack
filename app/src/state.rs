@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use crate::backend::{Backend, UiEvent};
 
 use crate::dto::{
-    self, ConnState, Notice, Op, OpKey, RunResult, Snapshot, StatePatch, Target, UiError,
+    self, ConnState, Notice, Op, OpKey, Refusal, RunResult, Snapshot, StatePatch, Target, UiError,
 };
 
 const MAX_BACKOFF_SECS: u32 = 30;
@@ -42,17 +42,18 @@ pub fn backoff_secs(attempt: u32) -> u32 {
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct PullState {
-    pub status: String,
+    /// The daemon's last progress line, if it sent one.
+    pub status: Option<String>,
     /// layer id → (current, total)
     pub layers: BTreeMap<String, (i64, i64)>,
 }
 
 impl PullState {
     pub fn update(&mut self, p: PullProgress) {
-        self.status = match &p.layer {
+        self.status = Some(match &p.layer {
             Some(l) => format!("{l}: {}", p.status),
             None => p.status.clone(),
-        };
+        });
         let Some(layer) = p.layer else { return };
         if p.status.starts_with("Downloading") {
             if let (Some(cur), Some(total)) = (p.current, p.total) {
@@ -500,9 +501,7 @@ impl<C> Inner<C> {
         }
         for run in self.compose_runs.values_mut() {
             if matches!(run.result, RunResult::Running) {
-                run.result = RunResult::Failed {
-                    message: "Interrupted by reconnect.".into(),
-                };
+                run.result = RunResult::Interrupted;
                 self.dirty_slices.compose_runs = true;
             }
         }
@@ -711,10 +710,10 @@ impl<C> AppState<C> {
     where
         C: Clone,
     {
-        self.lock().engine.clone().ok_or_else(|| UiError {
-            kind: dto::UiErrorKind::Transport,
-            message: "Not connected to Docker Engine.".into(),
-        })
+        self.lock()
+            .engine
+            .clone()
+            .ok_or_else(|| UiError::refused(Refusal::NotConnected))
     }
 
     /// Compose labels of a project, taken from its containers (never from the UI).
@@ -789,16 +788,14 @@ fn start_daemon_with<D: Driver>(driver: &D) -> Result<(), UiError> {
     let (target, label) = {
         let mut inner = driver.state().lock();
         let Some(label) = inner.daemon_startable else {
-            return Err(UiError {
-                kind: dto::UiErrorKind::Local,
-                message: format!(
-                    "Docker Stack cannot start the daemon behind {}.",
-                    inner.target.host
-                ),
-            });
+            return Err(UiError::refused(Refusal::CannotStartDaemon {
+                host: inner.target.host.clone(),
+            }));
         };
         if inner.daemon_starting.is_some() {
-            return Err(busy(&format!("Starting {label}")));
+            return Err(UiError::refused(Refusal::AlreadyStartingDaemon(
+                label.to_owned(),
+            )));
         }
         inner.daemon_starting = Some(label);
         (inner.target.clone(), label)
@@ -821,7 +818,7 @@ fn start_daemon_with<D: Driver>(driver: &D) -> Result<(), UiError> {
             Ok(_) => task_driver.emit_notice(Notice::DaemonStarted(label.to_owned())),
             Err(e) => {
                 tracing::warn!(error = %e, "could not start the docker daemon");
-                task_driver.emit_notice(Notice::Error(e.to_string()));
+                task_driver.emit_notice(Notice::Error(UiError::from(e)));
             }
         }
         if reconnect {
@@ -1291,7 +1288,7 @@ fn refresh_with<D: Driver>(driver: &D, kind: ResourceKind) {
                     Err(e) if e.is_connection_lost() => {
                         return connection_lost_with(&task_driver, generation, &e);
                     }
-                    Err(e) => return task_driver.emit_notice(Notice::Error(e.to_string())),
+                    Err(e) => return task_driver.emit_notice(Notice::Error(UiError::from(e))),
                 }
             }};
         }
@@ -1326,13 +1323,6 @@ fn refresh_all_with<D: Driver>(driver: &D) {
 }
 
 // ---- operations ----
-
-fn busy(what: &str) -> UiError {
-    UiError {
-        kind: dto::UiErrorKind::Conflict,
-        message: format!("{what} is already in progress."),
-    }
-}
 
 /// Runs an operation keyed by `key` (refused while one with that key runs, across
 /// reconnects too), then re-lists `kinds`. Failures become an error notice naming `what`,
@@ -1378,7 +1368,7 @@ where
     let (generation, op_id) = {
         let mut inner = driver.state().lock();
         let Some(op_id) = inner.leases.take(&key, true) else {
-            return Err(busy("An operation on this item"));
+            return Err(UiError::refused(Refusal::Busy(key)));
         };
         inner.dirty_slices.pending = true;
         (inner.generation, op_id)
@@ -1426,16 +1416,10 @@ fn pull_with<D: Driver>(driver: &D, engine: D::Client, reference: String) -> Res
     {
         let mut inner = driver.state().lock();
         if inner.pulls.contains_key(&reference) {
-            return Err(busy(&format!("Pulling {reference}")));
+            return Err(UiError::refused(Refusal::AlreadyPulling(reference)));
         }
         let generation = inner.generation;
-        inner.pulls.insert(
-            reference.clone(),
-            PullState {
-                status: "Starting…".into(),
-                ..Default::default()
-            },
-        );
+        inner.pulls.insert(reference.clone(), PullState::default());
         inner.dirty_slices.pulls = true;
         let task_driver = driver.clone();
         let task_ref = reference.clone();
@@ -1514,7 +1498,7 @@ fn compose_with<D: Driver>(
     {
         let mut inner = driver.state().lock();
         let Some(op_id) = inner.leases.take(&key, false) else {
-            return Err(busy(&format!("A compose command for {}", labels.project)));
+            return Err(UiError::refused(Refusal::Busy(key)));
         };
         inner.dirty_slices.pending = true;
         let generation = inner.generation;
@@ -1559,7 +1543,7 @@ fn compose_with<D: Driver>(
                         ComposeOutput::Exit(r) => {
                             run.result = match &r {
                                 Ok(()) => RunResult::Ok,
-                                Err(e) => RunResult::Failed { message: e.clone() },
+                                Err(e) => RunResult::Failed(e.clone()),
                             };
                             inner.dirty_slices.compose_runs = true;
                             if inner.leases.release(&key, op_id) {
@@ -1580,7 +1564,10 @@ fn compose_with<D: Driver>(
                         }),
                         Err(e) => {
                             tracing::warn!(project = %task_project, error = %e, "compose command failed");
-                            task_driver.emit_notice(Notice::Error(e));
+                            task_driver.emit_notice(Notice::Error(UiError::text(
+                                dto::UiErrorKind::Local,
+                                e,
+                            )));
                         }
                     }
                     refresh_all_with(&task_driver);
@@ -1601,9 +1588,7 @@ fn compose_with<D: Driver>(
                         && let Some(run) = inner.compose_runs.get_mut(&task_project)
                         && matches!(run.result, RunResult::Running)
                     {
-                        run.result = RunResult::Failed {
-                            message: "Compose command ended unexpectedly.".into(),
-                        };
+                        run.result = RunResult::EndedUnexpectedly;
                         inner.dirty_slices.compose_runs = true;
                     }
                     inner.evict_finished_compose_runs();
@@ -1629,18 +1614,13 @@ fn cancel_compose_with<D: Driver>(driver: &D, project: &str) -> Result<(), UiErr
     let task = {
         let mut inner = driver.state().lock();
         let Some(task) = inner.compose_tasks.remove(project) else {
-            return Err(UiError {
-                kind: dto::UiErrorKind::NotFound,
-                message: format!("No running compose command for {project}."),
-            });
+            return Err(UiError::refused(Refusal::NoComposeRun(project.to_owned())));
         };
         if inner.leases.release_any(&key) {
             inner.dirty_slices.pending = true;
         }
         if let Some(run) = inner.compose_runs.get_mut(project) {
-            run.result = RunResult::Failed {
-                message: "Cancelled.".into(),
-            };
+            run.result = RunResult::Cancelled;
             inner.dirty_slices.compose_runs = true;
         }
         inner.evict_finished_compose_runs();
@@ -1834,7 +1814,7 @@ mod tests {
         assert_eq!(p.fraction(), Some(0.25));
         p.update(ev("b", "Download complete", None, None));
         assert_eq!(p.fraction(), Some(0.75));
-        assert_eq!(p.status, "b: Download complete");
+        assert_eq!(p.status.as_deref(), Some("b: Download complete"));
     }
 
     type PullStreamFactory =
@@ -2402,7 +2382,7 @@ mod tests {
         assert!(!is_connected(&driver));
         let notices = driver.0.notices.lock().unwrap().clone();
         assert!(
-            matches!(&notices[..], [Notice::Error(m)] if m.contains("systemctl failed")),
+            matches!(&notices[..], [Notice::Error(UiError { reason: dto::Reason::Text(m), .. })] if m.contains("systemctl failed")),
             "{notices:?}"
         );
     }
@@ -2688,7 +2668,7 @@ mod tests {
             "stale pull entry leaked across reconnect"
         );
         assert!(
-            matches!(snap.compose_runs[0].result, RunResult::Failed { .. }),
+            snap.compose_runs[0].result == RunResult::Interrupted,
             "interrupted compose run remained Running: {:?}",
             snap.compose_runs
         );
@@ -2961,12 +2941,7 @@ mod tests {
             .into_iter()
             .find(|r| r.project == "stuck")
             .unwrap();
-        assert_eq!(
-            stuck_run.result,
-            RunResult::Failed {
-                message: "Cancelled.".into()
-            }
-        );
+        assert_eq!(stuck_run.result, RunResult::Cancelled);
     }
 
     #[tokio::test]
@@ -3467,15 +3442,16 @@ mod tests {
         compose_with(&driver, labels("shop"), engine::ComposeCommand::Up).unwrap();
         settle_until(|| !driver.0.notices.lock().unwrap().is_empty()).await;
         let notices = driver.0.notices.lock().unwrap().clone();
-        assert_eq!(notices, [Notice::Error("no such service: web".into())]);
+        assert_eq!(
+            notices,
+            [Notice::Error(UiError::text(
+                dto::UiErrorKind::Local,
+                "no such service: web"
+            ))]
+        );
         let run = compose_run(&driver, "shop").unwrap();
         assert_eq!(run.lines, ["pulling"]);
-        assert_eq!(
-            run.result,
-            RunResult::Failed {
-                message: "no such service: web".into()
-            }
-        );
+        assert_eq!(run.result, RunResult::Failed("no such service: web".into()));
         assert!(!is_pending(&driver, &OpKey::Compose("shop".into())));
     }
 
@@ -3491,9 +3467,7 @@ mod tests {
         settle_until(|| !is_pending(&driver, &OpKey::Compose("shop".into()))).await;
         assert_eq!(
             compose_run(&driver, "shop").unwrap().result,
-            RunResult::Failed {
-                message: "Compose command ended unexpectedly.".into()
-            }
+            RunResult::EndedUnexpectedly
         );
         assert!(driver.0.notices.lock().unwrap().is_empty());
         // The project is free again.

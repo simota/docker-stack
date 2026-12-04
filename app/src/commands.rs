@@ -7,18 +7,15 @@ use crate::backend::{Backend, UiEvent};
 use crate::config::Config;
 use crate::dto::{
     CleanupScope, ComposeCommand, ContainerAction, ContainerUpdate, ContextEntry, ExecShell,
-    InspectKind, Notice, Op, OpKey, PruneKind, RunForm, RunTemplate, SkippedSetting, UiError,
-    UiErrorKind, UpdateCheck, UpdateOutcome,
+    InspectKind, Notice, Op, OpKey, PruneKind, Refusal, RunForm, RunTemplate, SkippedSetting,
+    UiError, UpdateCheck, UpdateOutcome,
 };
 use crate::{run_spec, state};
 
 type R<T> = Result<T, UiError>;
 
-pub(crate) fn invalid(message: impl Into<String>) -> UiError {
-    UiError {
-        kind: UiErrorKind::Local,
-        message: message.into(),
-    }
+fn refused(refusal: Refusal) -> UiError {
+    UiError::refused(refusal)
 }
 
 /// Reconnects immediately, skipping any backoff wait.
@@ -40,7 +37,7 @@ pub fn refresh(app: &Backend) {
 pub async fn list_contexts() -> R<Vec<ContextEntry>> {
     let entries = tokio::task::spawn_blocking(engine::list_contexts)
         .await
-        .map_err(|e| invalid(format!("Could not list Docker contexts: {e}")))?;
+        .map_err(|e| refused(Refusal::ContextsUnavailable(e.to_string())))?;
     Ok(entries
         .into_iter()
         .map(|c| ContextEntry {
@@ -59,12 +56,12 @@ fn resolve_target_for_context(
 ) -> R<engine::ConnectTarget> {
     match name {
         Some(n) => {
-            let entry = find(n).ok_or_else(|| invalid(format!("Unknown context {n}")))?;
+            let entry = find(n).ok_or_else(|| refused(Refusal::UnknownContext(n.to_owned())))?;
             if !entry.supported {
-                return Err(invalid(format!(
-                    "Context {n} ({}) uses an unsupported transport.",
-                    entry.host
-                )));
+                return Err(refused(Refusal::UnsupportedContext {
+                    name: n.to_owned(),
+                    host: entry.host,
+                }));
             }
             Ok(engine::ConnectTarget::from(&entry))
         }
@@ -83,13 +80,13 @@ pub async fn use_context(app: Backend, name: Option<String>) -> R<Config> {
         )
     })
     .await
-    .map_err(|e| invalid(format!("Could not resolve context: {e}")))??;
+    .map_err(|e| refused(Refusal::ContextsUnavailable(e.to_string())))??;
 
     let saved = app
         .config()
         .update_with_save(|c| c.context = name, |c| c.save())
         .await
-        .map_err(|e| invalid(format!("Could not save settings: {e}")))?;
+        .map_err(|e| refused(Refusal::SettingsNotSaved(e.to_string())))?;
     state::connect(&app, Some(target));
     Ok(saved)
 }
@@ -366,7 +363,8 @@ pub fn remove_network(app: &Backend, id: String) -> R<()> {
     )
 }
 
-pub(crate) fn valid_name(name: &str) -> R<String> {
+/// `name` trimmed, if it is a valid volume or network name.
+pub(crate) fn valid_name(name: &str) -> Option<String> {
     let name = name.trim();
     let ok = !name.is_empty()
         && name
@@ -376,17 +374,11 @@ pub(crate) fn valid_name(name: &str) -> R<String> {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
-    if ok {
-        Ok(name.to_owned())
-    } else {
-        Err(invalid(
-            "Names must start with a letter or digit and use only letters, digits, '_', '.' or '-'.",
-        ))
-    }
+    ok.then(|| name.to_owned())
 }
 
 pub fn create_volume(app: &Backend, name: &str) -> R<()> {
-    let name = valid_name(name)?;
+    let name = valid_name(name).ok_or_else(|| refused(Refusal::BadName))?;
     let engine = app.state().engine()?;
     let (key, what) = (
         OpKey::NewVolume(name.clone()),
@@ -397,7 +389,7 @@ pub fn create_volume(app: &Backend, name: &str) -> R<()> {
 }
 
 pub fn create_network(app: &Backend, name: &str) -> R<()> {
-    let name = valid_name(name)?;
+    let name = valid_name(name).ok_or_else(|| refused(Refusal::BadName))?;
     let engine = app.state().engine()?;
     let (key, what) = (
         OpKey::NewNetwork(name.clone()),
@@ -443,7 +435,7 @@ pub fn prune(app: &Backend, kind: PruneKind) -> R<()> {
 /// -> Volumes -> BuildCache`), sharing [`OpKey::Prune`] with single-page prunes.
 pub fn cleanup(app: &Backend, scope: CleanupScope) -> R<()> {
     if scope.is_empty() {
-        return Err(invalid("Select at least one item to clean up."));
+        return Err(refused(Refusal::NothingToCleanUp));
     }
     let engine = app.state().engine()?;
     let scope: engine::CleanupScope = scope.into();
@@ -463,7 +455,7 @@ pub fn cleanup(app: &Backend, scope: CleanupScope) -> R<()> {
 pub fn pull(app: &Backend, reference: &str) -> R<()> {
     let reference = reference.trim().to_owned();
     if reference.is_empty() || reference.chars().any(char::is_whitespace) {
-        return Err(invalid("Enter an image reference such as nginx:1.27."));
+        return Err(refused(Refusal::BadImageReference));
     }
     state::pull(app, app.state().engine()?, reference)
 }
@@ -473,7 +465,7 @@ pub fn compose(app: &Backend, project: &str, command: ComposeCommand) -> R<()> {
     let labels = app
         .state()
         .compose_labels(project)
-        .ok_or_else(|| invalid(format!("Unknown compose project {project}")))?;
+        .ok_or_else(|| refused(Refusal::UnknownComposeProject(project.to_owned())))?;
     state::compose(app, labels, command.into())
 }
 
@@ -570,7 +562,7 @@ pub async fn set_config(app: Backend, value: Config) -> R<Config> {
             |c| c.save(),
         )
         .await
-        .map_err(|e| invalid(format!("Could not save settings: {e}")))?;
+        .map_err(|e| refused(Refusal::SettingsNotSaved(e.to_string())))?;
     Ok(saved)
 }
 
@@ -580,8 +572,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        UpdateOutcome, copy_name, each, env_key, resolve_target_for_context, update_outcome,
-        valid_name,
+        Refusal, UiError, UpdateOutcome, copy_name, each, env_key, resolve_target_for_context,
+        update_outcome, valid_name,
     };
     use crate::config::{Config, ConfigStore};
 
@@ -601,16 +593,15 @@ mod tests {
             "web-copy-3"
         );
         assert_eq!(copy_name("", &taken(&["web"])), "");
-        assert!(valid_name(&copy_name("shop-web-1", &[])).is_ok());
+        assert!(valid_name(&copy_name("shop-web-1", &[])).is_some());
     }
 
     #[test]
     fn resource_names_are_validated() {
-        assert_eq!(valid_name(" data_1 ").unwrap(), "data_1");
-        assert!(valid_name("").is_err());
-        assert!(valid_name("-x").is_err());
-        assert!(valid_name("a b").is_err());
-        assert!(valid_name("a/b").is_err());
+        assert_eq!(valid_name(" data_1 ").as_deref(), Some("data_1"));
+        for bad in ["", "-x", "a b", "a/b"] {
+            assert_eq!(valid_name(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
@@ -643,13 +634,16 @@ mod tests {
         let r = each(vec![1, 2, 3], |i| {
             ran.push(i);
             if i >= 2 {
-                Err(super::invalid(format!("no {i}")))
+                Err(super::refused(Refusal::UnknownContext(format!("no {i}"))))
             } else {
                 Ok(())
             }
         });
         assert_eq!(ran, [1, 2, 3]);
-        assert_eq!(r.unwrap_err().message, "no 2");
+        assert_eq!(
+            r.unwrap_err().reason,
+            crate::dto::Reason::App(Refusal::UnknownContext("no 2".into()))
+        );
     }
 
     #[tokio::test]
@@ -734,7 +728,7 @@ mod tests {
         );
         let empty = super::CleanupScope::default();
         let err = super::cleanup(&app, empty).unwrap_err();
-        assert_eq!(err.kind, super::UiErrorKind::Local);
+        assert_eq!(err, UiError::refused(Refusal::NothingToCleanUp));
 
         let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<Result<(), engine::EngineError>>();
         crate::state::run_op(
@@ -755,7 +749,10 @@ mod tests {
             |_, ()| {},
         )
         .unwrap_err();
-        assert_eq!(conflict.kind, super::UiErrorKind::Conflict);
+        assert_eq!(
+            conflict,
+            UiError::refused(Refusal::Busy(super::OpKey::Prune))
+        );
         let _ = hold_tx.send(Ok(()));
     }
 }
