@@ -1105,7 +1105,7 @@ impl ContainersView {
                 .snap
                 .containers
                 .iter()
-                .filter(|c| !model::is_running(c) && c.state != ContainerState::Paused)
+                .filter(|c| model::prunable_container(c))
                 .count();
             if stopped == 0 {
                 cx.toast(t.no_stopped());
@@ -1419,7 +1419,13 @@ fn container_grid_row(row: &Row, cx: &Ctx, updates: &HashMap<String, Freshness>)
                     button("restart", &i.restart),
                 ]
             } else {
-                vec![button("start", &i.play), button("restart", &i.restart)]
+                // A dead or removing container cannot be started; Start selected leaves
+                // it out by the same rule.
+                let startable = model::startable(c);
+                vec![
+                    button("start", &i.play).enabled(connected && startable),
+                    button("restart", &i.restart).enabled(connected && startable),
+                ]
             };
             if busy {
                 buttons = buttons.into_iter().map(|b| b.enabled(false)).collect();
@@ -2982,7 +2988,7 @@ impl ImagesView {
             return;
         }
         if src == self.prune {
-            let dangling: Vec<_> = cx.snap.images.iter().filter(|i| i.dangling).collect();
+            let dangling = model::prunable_dangling_images(&cx.snap.images);
             if dangling.is_empty() {
                 return cx.toast(t.no_dangling());
             }
@@ -3147,13 +3153,6 @@ impl VolumesView {
         self.bulk.sync(cx, &self.list.table, n);
     }
 
-    fn api_version(cx: &Ctx) -> Option<String> {
-        match &cx.snap.conn {
-            ConnState::Connected { info } => Some(info.api_version.clone()),
-            _ => None,
-        }
-    }
-
     fn refresh(&mut self, cx: &mut Ctx) {
         let t = cx.t;
         let connected = cx.connected();
@@ -3247,13 +3246,10 @@ impl VolumesView {
             return;
         }
         if src == self.prune {
-            let used = model::usage_counts(&cx.snap.containers, |c| &c.volumes);
-            let all = model::prune_removes_named_volumes(Self::api_version(cx).as_deref());
-            let targets: Vec<_> = cx
-                .snap
-                .volumes
-                .iter()
-                .filter(|v| !used.contains_key(v.name.as_str()) && (all || v.anonymous))
+            let all = engine::prune_removes_named_volumes(model::snapshot_api_version(cx.snap));
+            let targets: Vec<_> = model::unused_volumes(&cx.snap.volumes, &cx.snap.containers)
+                .into_iter()
+                .filter(|v| all || v.anonymous)
                 .collect();
             if targets.is_empty() {
                 return cx.toast(t.no_unused_volumes());
@@ -3501,14 +3497,8 @@ impl NetworksView {
         if m.downcast_ref::<ButtonClicked>().is_none() {
             return;
         }
-        let used = model::usage_counts(&cx.snap.containers, |c| &c.networks);
         if src == self.prune {
-            let n = cx
-                .snap
-                .networks
-                .iter()
-                .filter(|n| !n.builtin && !used.contains_key(n.name.as_str()))
-                .count();
+            let n = model::unused_networks(&cx.snap.networks, &cx.snap.containers).len();
             if n == 0 {
                 return cx.toast(t.no_unused_networks());
             }
@@ -4083,6 +4073,38 @@ mod tests {
             compose: None,
             networks: Vec::new(),
             volumes: Vec::new(),
+        }
+    }
+
+    /// A row offers Start (and Restart) only where Start selected would act too.
+    #[test]
+    fn a_row_offers_start_only_to_a_startable_container() {
+        let mut f = Fixture::new();
+        f.set_connected(true);
+        for state in [
+            ContainerState::Created,
+            ContainerState::Exited,
+            ContainerState::Dead,
+            ContainerState::Removing,
+            ContainerState::Unknown,
+        ] {
+            f.snap.containers = vec![running(state)];
+            let cx = f.cx();
+            let row = Row::Container {
+                id: "c1".into(),
+                nested: false,
+            };
+            let grid = container_grid_row(&row, &cx, &HashMap::new());
+            let startable = matches!(state, ContainerState::Created | ContainerState::Exited);
+            let i = icons();
+            assert_eq!(
+                grid.buttons[..2],
+                [
+                    row_button(cx.t, "start", &i.play).enabled(startable),
+                    row_button(cx.t, "restart", &i.restart).enabled(startable),
+                ],
+                "{state:?}"
+            );
         }
     }
 

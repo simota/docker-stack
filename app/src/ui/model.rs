@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::dto::{
     CleanupImages, CleanupReport, CleanupScope, CleanupVolumes, ConnState, Container,
-    ContainerExit, ContainerState, ContainerUpdate, DaemonStatus, ExitCause, Freshness, LogStream,
-    Network, Notice, NoticeKind, SkippedSetting, Snapshot, StatePatch, SystemUsage, Target,
-    UiErrorKind, UpdateCheck, UpdateOutcome, Volume,
+    ContainerExit, ContainerState, ContainerUpdate, DaemonStatus, ExitCause, Freshness, Image,
+    LogStream, Network, Notice, NoticeKind, SkippedSetting, Snapshot, StatePatch, SystemUsage,
+    Target, UiErrorKind, UpdateCheck, UpdateOutcome, Volume,
 };
 
 use super::i18n::{TimeUnit, Tr};
@@ -277,8 +277,37 @@ pub fn tray_summary(containers: &[Container]) -> (usize, Vec<(String, String)>) 
 }
 
 /// API 1.42 (Docker 23) made `volume prune` remove only anonymous volumes by default.
-pub fn prune_removes_named_volumes(api_version: Option<&str>) -> bool {
-    engine::prune_removes_named_volumes(api_version)
+/// What a container prune removes: a container that is neither running, restarting
+/// nor paused.
+pub fn prunable_container(c: &Container) -> bool {
+    !is_running(c) && c.state != ContainerState::Paused
+}
+
+/// The dangling images a prune of dangling images removes: those no container uses.
+/// One whose containers the daemon did not count is included, so the estimate errs high.
+pub fn prunable_dangling_images(images: &[Image]) -> Vec<&Image> {
+    images
+        .iter()
+        .filter(|i| i.dangling && matches!(i.containers, None | Some(0)))
+        .collect()
+}
+
+/// The custom networks no container in `users` is attached to.
+pub fn unused_networks<'a>(networks: &'a [Network], users: &[Container]) -> Vec<&'a Network> {
+    let used = usage_counts(users, |c| &c.networks);
+    networks
+        .iter()
+        .filter(|n| !n.builtin && !used.contains_key(n.name.as_str()))
+        .collect()
+}
+
+/// The volumes no container in `users` mounts.
+pub fn unused_volumes<'a>(volumes: &'a [Volume], users: &[Container]) -> Vec<&'a Volume> {
+    let used = usage_counts(users, |c| &c.volumes);
+    volumes
+        .iter()
+        .filter(|v| !used.contains_key(v.name.as_str()))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,7 +336,7 @@ pub struct CleanupForm {
 
 impl CleanupForm {
     pub fn new(api_version: Option<&str>) -> Self {
-        let legacy_volumes = prune_removes_named_volumes(api_version);
+        let legacy_volumes = engine::prune_removes_named_volumes(api_version);
         Self {
             containers: true,
             networks: true,
@@ -321,7 +350,7 @@ impl CleanupForm {
     }
 
     pub fn sync_api(&mut self, api_version: Option<&str>) {
-        let legacy = prune_removes_named_volumes(api_version);
+        let legacy = engine::prune_removes_named_volumes(api_version);
         if legacy && !self.legacy_volumes {
             // Never carry an anonymous-only default across to a legacy daemon where it
             // would delete named volumes without consent.
@@ -442,32 +471,23 @@ pub fn cleanup_preview(snap: &Snapshot, form: &CleanupForm, t: Tr) -> CleanupPre
     let stopped = snap
         .containers
         .iter()
-        .filter(|c| !is_running(c) && c.state != ContainerState::Paused)
+        .filter(|c| prunable_container(c))
         .count();
 
+    // The containers left once the stopped ones are removed (when that step is on).
     let kept_containers: Vec<Container> = if form.containers {
         snap.containers
             .iter()
-            .filter(|c| is_running(c) || c.state == ContainerState::Paused)
+            .filter(|c| !prunable_container(c))
             .cloned()
             .collect()
     } else {
         snap.containers.clone()
     };
 
-    let used_nets = usage_counts(&kept_containers, |c| &c.networks);
-    let unused_nets = snap
-        .networks
-        .iter()
-        .filter(|n| !n.builtin && !used_nets.contains_key(n.name.as_str()))
-        .count();
+    let unused_nets = unused_networks(&snap.networks, &kept_containers).len();
 
-    let dangling: Vec<_> = snap
-        .images
-        .iter()
-        // An uncounted dangling image is counted as removable: the estimate errs high.
-        .filter(|i| i.dangling && matches!(i.containers, None | Some(0)))
-        .collect();
+    let dangling = prunable_dangling_images(&snap.images);
     let dangling_text = if dangling.is_empty() {
         t.cleanup_count(0)
     } else {
@@ -493,12 +513,7 @@ pub fn cleanup_preview(snap: &Snapshot, form: &CleanupForm, t: Tr) -> CleanupPre
         t.cleanup_count_size(tagged.len(), &format_bytes(size))
     };
 
-    let used_vols = usage_counts(&kept_containers, |c| &c.volumes);
-    let unused_vols: Vec<&Volume> = snap
-        .volumes
-        .iter()
-        .filter(|v| !used_vols.contains_key(v.name.as_str()))
-        .collect();
+    let unused_vols = unused_volumes(&snap.volumes, &kept_containers);
 
     let (volumes_text, named_text) = if form.legacy_volumes {
         (format_volume_group(&unused_vols, t), String::new())
@@ -1508,6 +1523,31 @@ mod tests {
         assert_eq!(v.starting, Some(("Docker Desktop".into(), 60)));
     }
 
+    /// The Images page's Prune and Clean up count the same dangling images.
+    #[test]
+    fn a_dangling_image_a_container_uses_is_not_prunable() {
+        let image = |id: &str, dangling: bool, containers: Option<u32>| Image {
+            id: id.into(),
+            short_id: id.into(),
+            tags: Vec::new(),
+            size: 1.0,
+            created: 0.0,
+            containers,
+            dangling,
+        };
+        let images = [
+            image("free", true, Some(0)),
+            image("uncounted", true, None),
+            image("used", true, Some(1)),
+            image("tagged", false, Some(0)),
+        ];
+        let ids: Vec<_> = prunable_dangling_images(&images)
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(ids, ["free", "uncounted"]);
+    }
+
     #[test]
     fn usage_counts_count_each_container_once_per_name() {
         let mut v = sample();
@@ -1556,10 +1596,10 @@ mod tests {
 
     #[test]
     fn volume_prune_scope_follows_the_api_version() {
-        assert!(prune_removes_named_volumes(Some("1.41")));
-        assert!(!prune_removes_named_volumes(Some("1.42")));
-        assert!(!prune_removes_named_volumes(Some("1.47")));
-        assert!(!prune_removes_named_volumes(None));
+        assert!(engine::prune_removes_named_volumes(Some("1.41")));
+        assert!(!engine::prune_removes_named_volumes(Some("1.42")));
+        assert!(!engine::prune_removes_named_volumes(Some("1.47")));
+        assert!(!engine::prune_removes_named_volumes(None));
     }
 
     #[test]

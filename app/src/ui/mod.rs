@@ -1059,7 +1059,7 @@ impl DockerScreen {
         let legacy_changed = self
             .cleanup
             .as_ref()
-            .is_some_and(|s| s.form.legacy_volumes != model::prune_removes_named_volumes(api));
+            .is_some_and(|s| s.form.legacy_volumes != engine::prune_removes_named_volumes(api));
         if legacy_changed {
             let mut form = self.cleanup.as_ref().unwrap().form;
             form.sync_api(api);
