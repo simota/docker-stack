@@ -77,6 +77,10 @@ struct StderrSubscriber {
 }
 
 impl StderrSubscriber {
+    /// The level comes from `RUST_LOG`, which here takes a single level word
+    /// (`trace`, `debug`, `info`, `warn`, `error`, any case) for every target.
+    /// Anything else, including per-target directives such as `engine=debug`,
+    /// means `info`.
     fn from_env() -> Self {
         let max_level = match std::env::var("RUST_LOG")
             .ok()
@@ -217,7 +221,7 @@ mod tests {
 
     #[test]
     fn subscriber_records_span_fields_and_elapsed_microseconds() {
-        // P-016: debug spans record fields and elapsed_us on close for diagnostics.
+        // debug spans record fields and elapsed_us on close for diagnostics.
         let ((), lines) = capture(|| {
             let span = tracing::debug_span!(
                 "refresh_list",

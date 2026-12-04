@@ -34,14 +34,16 @@ pub struct ConnectTarget {
     pub host: String,
     /// Where this target came from, for display ("DOCKER_HOST", "context: foo", ...).
     pub source: String,
-    /// The Docker context name, when the target came from one.
+    /// The context it is, as listed by [`list_contexts`]: a Docker context, `default`
+    /// or [`ROOTLESS_CONTEXT`]. `None` for `DOCKER_HOST`.
     pub context: Option<String>,
     /// Client/CA certificates when TLS verification is enabled for this target.
     pub tls: Option<TlsFiles>,
 }
 
 impl ConnectTarget {
-    pub fn is_supported_scheme(host: &str) -> bool {
+    /// Whether the app can reach a host of this scheme (it cannot use ssh).
+    pub(crate) fn is_supported_scheme(host: &str) -> bool {
         !host.starts_with("ssh://")
     }
 
@@ -89,7 +91,9 @@ impl ConnectTarget {
 pub struct ContextEntry {
     pub name: String,
     pub host: String,
+    /// The context the docker CLI would use now (never while `DOCKER_HOST` is set).
     pub current: bool,
+    /// Whether the app can reach its host (not over ssh).
     pub supported: bool,
     pub tls: Option<TlsFiles>,
 }
@@ -129,37 +133,87 @@ fn current_context_name(config_dir: &Path, env_context: Option<&str>) -> Option<
     v.get("currentContext")?.as_str().map(str::to_owned)
 }
 
-fn context_meta(config_dir: &Path, name: &str) -> Option<(String, Option<TlsFiles>)> {
-    let digest = Sha256::digest(name.as_bytes());
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    let meta = config_dir
-        .join("contexts/meta")
-        .join(&hex)
-        .join("meta.json");
+/// A stored context: `contexts/meta/<hex>/meta.json`, its TLS files under
+/// `contexts/tls/<hex>/docker` (`<hex>` is the SHA-256 of its name).
+struct StoredContext {
+    /// The name in the file, if it has one.
+    name: Option<String>,
+    host: String,
+    tls: Option<TlsFiles>,
+}
+
+fn read_stored_context(config_dir: &Path, hex: &str) -> Option<StoredContext> {
+    let meta = config_dir.join("contexts/meta").join(hex).join("meta.json");
     let raw = read_meta_file(&meta)?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    if let Some(stored_name) = v.get("Name").and_then(|n| n.as_str())
-        && stored_name != name
-    {
-        return None;
-    }
+    let name = v.get("Name").and_then(|n| n.as_str()).map(str::to_owned);
     let host = v.pointer("/Endpoints/docker/Host")?.as_str()?.to_owned();
     let skip_tls = v
         .pointer("/Endpoints/docker/SkipTLSVerify")
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
     let tls = (!skip_tls)
-        .then(|| config_dir.join("contexts/tls").join(&hex).join("docker"))
+        .then(|| config_dir.join("contexts/tls").join(hex).join("docker"))
         .and_then(|d| tls_files_in(&d));
-    Some((host, tls))
+    Some(StoredContext { name, host, tls })
+}
+
+/// The host and TLS files of context `name`, read from its one file.
+fn context_meta(config_dir: &Path, name: &str) -> Option<(String, Option<TlsFiles>)> {
+    let digest = Sha256::digest(name.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let stored = read_stored_context(config_dir, &hex)?;
+    if stored.name.as_deref().is_some_and(|n| n != name) {
+        return None;
+    }
+    Some((stored.host, stored.tls))
+}
+
+/// Whether `DOCKER_HOST` overrides every context.
+fn host_override(env: &TargetEnv<'_>) -> bool {
+    env.docker_host.is_some_and(|h| !h.is_empty())
+}
+
+/// The name of the context the docker CLI would use (`default` when none is set).
+fn current_context(env: &TargetEnv<'_>) -> String {
+    env.config_dir
+        .and_then(|d| current_context_name(d, env.docker_context))
+        .unwrap_or_else(|| "default".into())
+}
+
+fn default_entry(env: &TargetEnv<'_>, current: &str) -> ContextEntry {
+    ContextEntry {
+        name: "default".into(),
+        host: format!("unix://{}", env.system_socket.display()),
+        current: !host_override(env) && current == "default",
+        supported: true,
+        tls: None,
+    }
+}
+
+/// The rootless entry, when its socket exists. Never current: the CLI does not know it.
+fn rootless_entry(env: &TargetEnv<'_>) -> Option<ContextEntry> {
+    Some(ContextEntry {
+        name: ROOTLESS_CONTEXT.into(),
+        host: rootless_socket_in(env.xdg_runtime_dir)?,
+        current: false,
+        supported: true,
+        tls: None,
+    })
+}
+
+/// Where rootless Docker puts its socket.
+pub(crate) fn rootless_socket_path(xdg_runtime_dir: &Path) -> PathBuf {
+    xdg_runtime_dir.join("docker.sock")
 }
 
 fn rootless_socket_in(xdg_runtime_dir: Option<&Path>) -> Option<String> {
-    let p = xdg_runtime_dir?.join("docker.sock");
+    let p = rootless_socket_path(xdg_runtime_dir?);
     p.exists().then(|| format!("unix://{}", p.display()))
 }
 
-const SYSTEM_SOCKET_PATH: &str = "/var/run/docker.sock";
+/// The system daemon's socket, the `default` context.
+pub(crate) const SYSTEM_SOCKET_PATH: &str = "/var/run/docker.sock";
 
 /// The context this crate adds for the rootless Docker socket (`$XDG_RUNTIME_DIR/docker.sock`).
 /// The docker CLI does not know it: it is listed and found only here.
@@ -198,7 +252,7 @@ pub(crate) fn resolve_default_target_with(env: &TargetEnv<'_>) -> ConnectTarget 
         return ConnectTarget {
             host,
             source: "rootless".into(),
-            context: None,
+            context: Some(ROOTLESS_CONTEXT.into()),
             tls: None,
         };
     }
@@ -211,28 +265,9 @@ pub(crate) fn resolve_default_target_with(env: &TargetEnv<'_>) -> ConnectTarget 
 }
 
 pub(crate) fn list_contexts_with(env: &TargetEnv<'_>) -> Vec<ContextEntry> {
-    let host_override = env.docker_host.is_some_and(|h| !h.is_empty());
-    let current = env
-        .config_dir
-        .and_then(|d| current_context_name(d, env.docker_context))
-        .unwrap_or_else(|| "default".into());
-    let default_host = format!("unix://{}", env.system_socket.display());
-    let mut out = vec![ContextEntry {
-        name: "default".into(),
-        host: default_host,
-        current: !host_override && current == "default",
-        supported: true,
-        tls: None,
-    }];
-    if let Some(host) = rootless_socket_in(env.xdg_runtime_dir) {
-        out.push(ContextEntry {
-            name: ROOTLESS_CONTEXT.into(),
-            host,
-            current: false,
-            supported: true,
-            tls: None,
-        });
-    }
+    let current = current_context(env);
+    let mut out = vec![default_entry(env, &current)];
+    out.extend(rootless_entry(env));
     let Some(dir) = env.config_dir else {
         return out;
     };
@@ -242,25 +277,14 @@ pub(crate) fn list_contexts_with(env: &TargetEnv<'_>) -> Vec<ContextEntry> {
     let mut named: Vec<ContextEntry> = entries
         .flatten()
         .filter_map(|e| {
-            let meta_dir = e.path();
-            let raw = read_meta_file(&meta_dir.join("meta.json"))?;
-            let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-            let name = v.get("Name")?.as_str()?.to_owned();
-            let host = v.pointer("/Endpoints/docker/Host")?.as_str()?.to_owned();
-            let skip_tls = v
-                .pointer("/Endpoints/docker/SkipTLSVerify")
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false);
-            let hex = meta_dir.file_name()?.to_str()?;
-            let tls = (!skip_tls)
-                .then(|| dir.join("contexts/tls").join(hex).join("docker"))
-                .and_then(|d| tls_files_in(&d));
+            let stored = read_stored_context(dir, e.file_name().to_str()?)?;
+            let name = stored.name?;
             Some(ContextEntry {
-                current: !host_override && name == current,
-                supported: ConnectTarget::is_supported_scheme(&host),
+                current: !host_override(env) && name == current,
+                supported: ConnectTarget::is_supported_scheme(&stored.host),
                 name,
-                host,
-                tls,
+                host: stored.host,
+                tls: stored.tls,
             })
         })
         .collect();
@@ -270,35 +294,18 @@ pub(crate) fn list_contexts_with(env: &TargetEnv<'_>) -> Vec<ContextEntry> {
 }
 
 pub(crate) fn find_context_with(env: &TargetEnv<'_>, name: &str) -> Option<ContextEntry> {
-    let host_override = env.docker_host.is_some_and(|h| !h.is_empty());
-    let current = env
-        .config_dir
-        .and_then(|d| current_context_name(d, env.docker_context))
-        .unwrap_or_else(|| "default".into());
+    let current = current_context(env);
     if name == "default" {
-        return Some(ContextEntry {
-            name: "default".into(),
-            host: format!("unix://{}", env.system_socket.display()),
-            current: !host_override && current == "default",
-            supported: true,
-            tls: None,
-        });
+        return Some(default_entry(env, &current));
     }
     if name == ROOTLESS_CONTEXT {
-        let host = rootless_socket_in(env.xdg_runtime_dir)?;
-        return Some(ContextEntry {
-            name: ROOTLESS_CONTEXT.into(),
-            host,
-            current: false,
-            supported: true,
-            tls: None,
-        });
+        return rootless_entry(env);
     }
     let dir = env.config_dir?;
     let (host, tls) = context_meta(dir, name)?;
     Some(ContextEntry {
         name: name.to_owned(),
-        current: !host_override && name == current,
+        current: !host_override(env) && name == current,
         supported: ConnectTarget::is_supported_scheme(&host),
         host,
         tls,
@@ -391,7 +398,6 @@ mod tests {
 
     #[test]
     fn context_tls_and_ssh_support_are_classified() {
-        // A-003 / R-03
         let tmp = std::env::temp_dir().join(format!("ds-ctx-tls-{}", std::process::id()));
         write_context(&tmp, "secure", "tcp://10.0.0.2:2376", false, true);
         write_context(&tmp, "sshbox", "ssh://ops@10.0.0.3", false, false);
@@ -433,7 +439,6 @@ mod tests {
 
     #[test]
     fn precedence_orders_docker_host_context_rootless_and_default() {
-        // A-006, A-009 / R-03, R-07
         let tmp = std::env::temp_dir().join(format!("ds-prec-{}", std::process::id()));
         let xdg = tmp.join("run");
         std::fs::create_dir_all(&xdg).unwrap();
@@ -469,7 +474,10 @@ mod tests {
             docker_context: None,
             ..by_host
         };
-        assert_eq!(resolve_default_target_with(&by_rootless).source, "rootless");
+        let rootless = resolve_default_target_with(&by_rootless);
+        assert_eq!(rootless.source, "rootless");
+        // The same context as when it is picked from the list.
+        assert_eq!(rootless.context.as_deref(), Some(ROOTLESS_CONTEXT));
 
         std::fs::remove_file(xdg.join("docker.sock")).unwrap();
         assert_eq!(
@@ -515,7 +523,7 @@ mod tests {
 
     #[test]
     fn find_context_resolves_by_sha256_in_constant_reads() {
-        // P-011: direct context lookup reads one meta.json instead of scanning all K contexts.
+        // direct context lookup reads one meta.json instead of scanning all K contexts.
         let tmp = std::env::temp_dir().join(format!("ds-find-ctx-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         for i in 0..30 {
@@ -558,7 +566,7 @@ mod tests {
 
     #[test]
     fn preflight_connects_async_and_times_out_or_errors_without_blocking() {
-        // P-012: preflight uses non-blocking tokio UnixStream::connect with a bounded timeout.
+        // preflight uses non-blocking tokio UnixStream::connect with a bounded timeout.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

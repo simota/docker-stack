@@ -50,7 +50,7 @@ pub(crate) fn template_from_inspect(container: &Value, image: Option<&Value>) ->
         let target = m["Destination"].as_str().unwrap_or_default().to_owned();
         let kind = m["Type"].as_str().unwrap_or_default();
         let volume = m["Name"].as_str().unwrap_or_default();
-        if kind == "volume" && !volume.is_empty() && !is_anonymous(volume) {
+        if kind == "volume" && !volume.is_empty() && !is_anonymous_name(volume) {
             volumes.push(VolumeMount {
                 volume: volume.to_owned(),
                 target,
@@ -76,7 +76,7 @@ pub(crate) fn template_from_inspect(container: &Value, image: Option<&Value>) ->
 
     let network = match host["NetworkMode"].as_str().unwrap_or_default() {
         "" | "default" | "bridge" => None,
-        mode if mode.contains(':') => {
+        mode if mode.starts_with("container:") => {
             // `container:<id>` shares another container's network stack.
             skipped.push(SkippedSetting::NetworkMode(mode.to_owned()));
             None
@@ -164,7 +164,9 @@ fn other_settings(container: &Value, image: Option<&Value>) -> Vec<String> {
     let network_mode = host["NetworkMode"].as_str().unwrap_or_default();
     // With the host's network (or another container's) the hostname is not chosen.
     let own_network = !(network_mode == "host" || network_mode.starts_with("container:"));
-    if let Some(name) = text(&config["Hostname"]).filter(|h| own_network && h != short(id)) {
+    if let Some(name) =
+        text(&config["Hostname"]).filter(|h| own_network && h != crate::short_id(id))
+    {
         flag("--hostname", Some(name));
     }
     if let Some(domain) = text(&config["Domainname"]) {
@@ -362,11 +364,8 @@ fn size(bytes: i64) -> String {
     }
 }
 
-fn short(id: &str) -> &str {
-    &id[..id.len().min(12)]
-}
-
-fn strings(v: &Value) -> Vec<String> {
+/// The strings in a JSON array of the inspect data (none when it is null).
+pub(crate) fn strings(v: &Value) -> Vec<String> {
     v.as_array()
         .into_iter()
         .flatten()
@@ -414,8 +413,9 @@ fn ports(bindings: &Value) -> Vec<PublishedPort> {
     out
 }
 
-/// Docker names an anonymous volume with 64 hex digits; a copy gets a fresh one.
-fn is_anonymous(name: &str) -> bool {
+/// Docker names an anonymous volume with 64 hex digits (inspect data has no volume
+/// labels to read). A copy gets a fresh one.
+pub(crate) fn is_anonymous_name(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

@@ -85,7 +85,7 @@ On macOS, use `⌘` instead of `Ctrl`.
 | `Ctrl+F` | Focus the container search |
 | `Ctrl+R` | Reload every list |
 | `Ctrl+L` / `Ctrl+E` | Open logs / exec for the selected container |
-| `Esc` | Clear the selection and close the detail pane (Inspect on Images, Volumes and Networks) |
+| `Esc` | Clear the selection and close the pane beside the list (the detail pane or Run form on Containers, Inspect or the Run form on Images, Inspect on Volumes and Networks) |
 | `Delete` | Remove the selected containers, images, volumes or networks (asks first; built-in networks are left out) |
 
 The icon buttons at the right end of each row act on that row:
@@ -161,7 +161,7 @@ Settings live in `$XDG_CONFIG_HOME/docker-stack/config.toml` (default `~/.config
 | Key | Default | Meaning |
 |---|---|---|
 | `context` | none | Docker context to pin; none follows the CLI default |
-| `log_lines` | `10000` | Lines kept per open log (100–1,000,000) |
+| `log_lines` | `10000` | Lines kept per open log (100–1,000,000; out-of-range values are clamped). A log opens with at most 10,000 lines of history |
 | `theme` | `"system"` | `"system"` / `"light"` / `"dark"` |
 | `show_stopped` | `true` | Show stopped containers |
 | `language` | `"system"` | `"system"` / `"en"` / `"ja"` |

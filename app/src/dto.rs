@@ -1,5 +1,6 @@
 //! Types the backend hands to the UI; engine types never cross.
-//! Numbers that may exceed 32 bits (sizes, timestamps) are `f64`: exact up to 2^53.
+//! Byte counts and Unix timestamps (seconds) are `f64`: the UI only sums, compares,
+//! divides and formats them, and integers are exact up to 2^53.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiErrorKind {
@@ -30,7 +31,17 @@ impl UiError {
                 UiErrorKind::Conflict
             }
             Refusal::NoComposeRun(_) | Refusal::ExecEnded => UiErrorKind::NotFound,
-            _ => UiErrorKind::Local,
+            Refusal::CannotStartDaemon { .. }
+            | Refusal::UnknownComposeProject(_)
+            | Refusal::UnknownContext(_)
+            | Refusal::UnsupportedContext { .. }
+            | Refusal::ContextsUnavailable(_)
+            | Refusal::SettingsNotSaved(_)
+            | Refusal::BadName
+            | Refusal::NothingToCleanUp
+            | Refusal::BadImageReference
+            | Refusal::NoImageToRun
+            | Refusal::Input { .. } => UiErrorKind::Local,
         };
         UiError {
             kind,
@@ -93,7 +104,10 @@ pub enum Refusal {
     /// A new volume or network name breaks the naming rules.
     BadName,
     NothingToCleanUp,
+    /// The image to pull is empty or has spaces (`run_spec::image_reference`).
     BadImageReference,
+    /// The Run form has no usable image (the same rule as [`Refusal::BadImageReference`];
+    /// worded for the form, where the image comes from the row, not typed).
     NoImageToRun,
     /// A field of the Run form or the Exec tab is wrong.
     Input {
@@ -119,8 +133,12 @@ pub enum Field {
 /// typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputProblem {
-    /// Not a valid name (letters, digits, `_`, `.`, `-`; a letter or digit first).
+    /// Not a valid name (the rule is `run_spec::valid_name`).
     BadName,
+    /// A volume name in a list entry that is not a valid name.
+    BadVolumeName {
+        entry: String,
+    },
     HasSpaces,
     /// A quote (`'` or `"`) is not closed.
     UnclosedQuote(char),
@@ -240,7 +258,8 @@ pub enum ConnState {
     Connected {
         info: EngineInfo,
     },
-    /// Was connected and lost it; lists are kept (stale). Retrying automatically.
+    /// Was connected and lost it; lists are kept (stale). Retrying automatically after
+    /// `retry_in` seconds.
     Reconnecting {
         error: UiError,
         retry_in: u32,
@@ -347,9 +366,18 @@ pub struct Image {
     pub tags: Vec<String>,
     pub size: f64,
     pub created: f64,
-    /// Containers using the image; -1 when the daemon did not compute it.
-    pub containers: f64,
+    /// Containers using the image (running or not); `None` when the daemon did not
+    /// count them (it reports -1).
+    pub containers: Option<u32>,
     pub dangling: bool,
+}
+
+impl Image {
+    /// Whether a container is known to use the image. An uncounted image is not: its
+    /// removal is not forced.
+    pub fn in_use(&self) -> bool {
+        self.containers.is_some_and(|n| n > 0)
+    }
 }
 
 impl From<&engine::ImageSummary> for Image {
@@ -360,7 +388,7 @@ impl From<&engine::ImageSummary> for Image {
             tags: i.tags.clone(),
             size: i.size as f64,
             created: i.created as f64,
-            containers: i.containers as f64,
+            containers: u32::try_from(i.containers).ok(),
             dangling: i.is_dangling(),
         }
     }
@@ -386,8 +414,8 @@ impl Volume {
             driver: v.driver.clone(),
             mountpoint: v.mountpoint.clone(),
             created_at: v.created_at.clone(),
-            compose_project: v.labels.get("com.docker.compose.project").cloned(),
-            anonymous: v.labels.contains_key("com.docker.volume.anonymous"),
+            compose_project: v.compose_project().map(str::to_owned),
+            anonymous: v.is_anonymous(),
             size: size.map(|s| s as f64),
         }
     }
@@ -495,8 +523,9 @@ pub struct SystemUsage {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
-    /// Increases on every change; the UI keeps the snapshot with the highest revision,
-    /// since an invoke reply and an event may arrive in either order.
+    /// Increases on every change. The UI reads one snapshot at start and then applies
+    /// patches from the event channel, some of which may be older than that snapshot:
+    /// it ignores a patch whose revision is not higher than the one it has.
     pub revision: u32,
     pub conn: ConnState,
     pub target: Target,
@@ -508,13 +537,16 @@ pub struct Snapshot {
     pub pending: Vec<OpKey>,
     pub pulls: Vec<Pull>,
     pub compose_runs: Vec<ComposeRun>,
+    /// Whether `docker compose` runs; `None` until it has been checked.
     pub compose_available: Option<bool>,
     pub usage: SystemUsage,
     pub daemon: DaemonStatus,
 }
 
-/// Incremental state delta: unchanged resource slices are `None` so high-rate
-/// progress ticks (`pull`, `compose`) do not clone or serialize unaffected lists.
+/// Incremental state delta: the list fields (`containers` to `compose_runs`, and
+/// `usage`) are `None` when unchanged, so high-rate progress ticks (`pull`,
+/// `compose`) do not clone unaffected lists. `conn`, `target`, `compose_available`
+/// and `daemon` are sent whole every time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatePatch {
     pub revision: u32,
@@ -527,6 +559,7 @@ pub struct StatePatch {
     pub pending: Option<Vec<OpKey>>,
     pub pulls: Option<Vec<Pull>>,
     pub compose_runs: Option<Vec<ComposeRun>>,
+    /// Whether `docker compose` runs; `None` until it has been checked (not "unchanged").
     pub compose_available: Option<bool>,
     pub usage: Option<SystemUsage>,
     pub daemon: DaemonStatus,
@@ -584,7 +617,7 @@ pub enum Op {
 }
 
 /// A toast for the user, worded by the UI in its language.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Notice {
     /// `op` failed with the engine's `error`.
     Failed {
@@ -606,7 +639,8 @@ pub enum Notice {
     Pruned {
         kind: PruneKind,
         deleted: usize,
-        reclaimed: u64,
+        /// Bytes.
+        reclaimed: f64,
     },
     /// `docker compose <command>` finished for `project`.
     ComposeDone {
@@ -886,6 +920,28 @@ pub enum SkippedSetting {
     Env(String),
     /// Any other setting, as its `docker run` flag.
     Option(String),
+}
+
+impl From<RestartChoice> for engine::RestartPolicy {
+    fn from(c: RestartChoice) -> Self {
+        match c {
+            RestartChoice::No => Self::No,
+            RestartChoice::Always => Self::Always,
+            RestartChoice::UnlessStopped => Self::UnlessStopped,
+            RestartChoice::OnFailure => Self::OnFailure,
+        }
+    }
+}
+
+impl From<engine::RestartPolicy> for RestartChoice {
+    fn from(p: engine::RestartPolicy) -> Self {
+        match p {
+            engine::RestartPolicy::No => Self::No,
+            engine::RestartPolicy::Always => Self::Always,
+            engine::RestartPolicy::UnlessStopped => Self::UnlessStopped,
+            engine::RestartPolicy::OnFailure => Self::OnFailure,
+        }
+    }
 }
 
 impl From<engine::SkippedSetting> for SkippedSetting {
@@ -1188,7 +1244,6 @@ mod tests {
 
     #[test]
     fn compose_labels_dto_omits_host_filesystem_paths() {
-        // A-007 / R-13
         let c = engine::ContainerSummary {
             id: "abc".into(),
             name: "web".into(),
@@ -1244,5 +1299,22 @@ mod tests {
             report.partial_error,
             Some((CleanupStep::Images, "boom".into()))
         );
+    }
+
+    #[test]
+    fn an_image_the_daemon_did_not_count_has_no_container_count() {
+        let summary = |containers: i64| engine::ImageSummary {
+            id: "sha256:abc".into(),
+            tags: vec!["web:1".into()],
+            size: 1,
+            created: 0,
+            containers,
+        };
+        let uncounted = Image::from(&summary(-1));
+        assert_eq!(uncounted.containers, None);
+        assert!(!uncounted.in_use());
+        assert_eq!(Image::from(&summary(0)).containers, Some(0));
+        assert!(!Image::from(&summary(0)).in_use());
+        assert!(Image::from(&summary(2)).in_use());
     }
 }

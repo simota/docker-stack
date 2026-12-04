@@ -40,15 +40,19 @@ pub(crate) fn start_command_for(
     xdg_runtime_dir: Option<&Path>,
 ) -> Option<StartCommand> {
     let under_home = |rel: &str| home.is_some_and(|h| socket == h.join(rel));
-    let system =
-        socket == Path::new("/var/run/docker.sock") || socket == Path::new("/run/docker.sock");
+    // /var/run is a link to /run on most Linux systems.
+    let system = socket == Path::new(crate::target::SYSTEM_SOCKET_PATH)
+        || socket == Path::new("/run/docker.sock");
     match os {
         Os::Linux if system => Some(StartCommand {
             label: "docker.service",
             program: "pkexec",
             args: &["systemctl", "start", "docker.service"],
         }),
-        Os::Linux if xdg_runtime_dir.is_some_and(|d| socket == d.join("docker.sock")) => {
+        Os::Linux
+            if xdg_runtime_dir
+                .is_some_and(|d| socket == crate::target::rootless_socket_path(d)) =>
+        {
             Some(StartCommand {
                 label: "docker.service (rootless)",
                 program: "systemctl",

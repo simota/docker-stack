@@ -57,6 +57,15 @@ impl Default for Config {
 
 pub const LOG_LINES_MIN: u32 = 100;
 pub const LOG_LINES_MAX: u32 = 1_000_000;
+/// At most this many lines of history are fetched when a log opens, whatever
+/// `log_lines` is, so the first batch stays small; lines that arrive after it are
+/// kept up to `log_lines`.
+pub const LOG_HISTORY_MAX: u32 = 10_000;
+
+/// `log_lines` brought into `LOG_LINES_MIN..=LOG_LINES_MAX`.
+pub fn clamp_log_lines(n: u32) -> u32 {
+    n.clamp(LOG_LINES_MIN, LOG_LINES_MAX)
+}
 
 pub fn resolve_path(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
     let base = xdg_config_home
@@ -76,7 +85,7 @@ fn path() -> Option<PathBuf> {
 }
 
 impl Config {
-    /// A missing or unreadable file yields defaults.
+    /// A missing, unreadable or unparsable file yields defaults (see [`Self::load_from`]).
     pub fn load() -> Self {
         path().map(|p| Self::load_from(&p)).unwrap_or_default()
     }
@@ -99,10 +108,7 @@ impl Config {
 
     #[cfg(test)]
     pub fn parse(s: &str) -> Self {
-        Self::try_parse(s).unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "invalid config.toml; falling back to defaults");
-            Self::default()
-        })
+        Self::try_parse(s).expect("valid config.toml")
     }
 
     fn try_parse(s: &str) -> Result<Self, toml::de::Error> {
@@ -110,11 +116,13 @@ impl Config {
     }
 
     pub fn normalized(mut self) -> Self {
-        self.log_lines = self.log_lines.clamp(LOG_LINES_MIN, LOG_LINES_MAX);
+        self.log_lines = clamp_log_lines(self.log_lines);
         self
     }
 
-    /// Writes atomically (temp file + rename).
+    /// Writes atomically (temp file + rename). With neither `$XDG_CONFIG_HOME` nor
+    /// `$HOME` set there is no settings file: nothing is written, and settings last
+    /// for this run only.
     pub fn save(&self) -> std::io::Result<()> {
         let Some(p) = path() else { return Ok(()) };
         self.save_to(&p)
@@ -205,28 +213,16 @@ mod tests {
     }
 
     #[test]
-    fn ignores_unknown_keys_clamps_and_logs_warning_on_corrupt_toml() {
-        // A-008 / R-05
+    fn ignores_unknown_keys_and_clamps() {
         let c = Config::parse("future_key = 3\nlog_lines = 5\ntheme = \"light\"\n");
         assert_eq!(c.log_lines, LOG_LINES_MIN);
         assert_eq!(c.theme, ThemePref::Light);
         // A file written before a setting existed keeps the setting's default.
         assert!(!c.increase_contrast);
-
-        let (parsed, events) = crate::logging::capture(|| Config::parse("not = = toml"));
-        assert_eq!(parsed, Config::default());
-        assert!(
-            events
-                .iter()
-                .any(|(lvl, line)| *lvl == tracing::Level::WARN
-                    && line.contains("invalid config.toml")),
-            "{events:?}"
-        );
     }
 
     #[test]
     fn save_to_and_load_from_roundtrip_and_xdg_path_precedence() {
-        // A-009 / R-07
         assert_eq!(
             resolve_path(Some(Path::new("/xdg")), Some(Path::new("/home/u"))),
             Some(PathBuf::from("/xdg/docker-stack/config.toml"))
@@ -266,7 +262,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ds-config-bad-{}", std::process::id()));
         let file = dir.join("config.toml");
         crate::files::write_atomic(&file, "theme = \"dark\"\nlog_lines = = 5\n").unwrap();
-        assert_eq!(Config::load_from(&file), Config::default());
+        let (loaded, events) = crate::logging::capture(|| Config::load_from(&file));
+        assert_eq!(loaded, Config::default());
+        assert!(
+            events
+                .iter()
+                .any(|(lvl, line)| *lvl == tracing::Level::WARN && line.contains("does not parse")),
+            "{events:?}"
+        );
         Config::default().save_to(&file).unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.join("config.toml.invalid")).unwrap(),

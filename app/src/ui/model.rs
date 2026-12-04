@@ -5,20 +5,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::dto::{
     CleanupImages, CleanupReport, CleanupScope, CleanupVolumes, ConnState, Container,
-    ContainerExit, ContainerState, ContainerUpdate, DaemonStatus, ExitCause, Freshness, LogStream,
-    Network, Notice, NoticeKind, SkippedSetting, Snapshot, StatePatch, SystemUsage, Target,
-    UiErrorKind, UpdateCheck, UpdateOutcome, Volume,
+    ContainerExit, ContainerState, ContainerUpdate, DaemonStatus, ExitCause, Freshness, Image,
+    LogStream, Network, Notice, NoticeKind, SkippedSetting, Snapshot, StatePatch, SystemUsage,
+    Target, UiErrorKind, UpdateCheck, UpdateOutcome, Volume,
 };
 
 use super::i18n::{TimeUnit, Tr};
 
 pub fn format_bytes(n: f64) -> String {
     engine::format_bytes(n.max(0.0) as u64)
-}
-
-pub fn short_id(id: &str) -> &str {
-    let id = id.strip_prefix("sha256:").unwrap_or(id);
-    &id[..id.len().min(12)]
 }
 
 pub fn relative_time(unix_secs: f64, now_secs: f64, t: Tr) -> String {
@@ -58,7 +53,8 @@ pub fn stoppable(c: &Container) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
     Running,
-    Paused,
+    /// Paused or restarting: up, but not serving as it should.
+    Warn,
     Idle,
 }
 
@@ -75,13 +71,13 @@ pub fn emblem_slots(containers: &[Container]) -> [Slot; 6] {
         .iter()
         .filter(|c| c.state == ContainerState::Running)
         .count();
-    let paused = containers
+    let unsettled = containers
         .iter()
         .filter(|c| matches!(c.state, ContainerState::Paused | ContainerState::Restarting))
         .count();
     let lit = share(running).max(usize::from(running > 0)).min(6);
-    let warn = if paused > 0 {
-        share(paused).max(1).min(6 - lit)
+    let warn = if unsettled > 0 {
+        share(unsettled).max(1).min(6 - lit)
     } else {
         0
     };
@@ -89,23 +85,10 @@ pub fn emblem_slots(containers: &[Container]) -> [Slot; 6] {
         if i < lit {
             *slot = Slot::Running;
         } else if i < lit + warn {
-            *slot = Slot::Paused;
+            *slot = Slot::Warn;
         }
     }
     slots
-}
-
-pub fn state_label(s: ContainerState) -> &'static str {
-    match s {
-        ContainerState::Created => "created",
-        ContainerState::Running => "running",
-        ContainerState::Paused => "paused",
-        ContainerState::Restarting => "restarting",
-        ContainerState::Exited => "exited",
-        ContainerState::Removing => "removing",
-        ContainerState::Dead => "dead",
-        ContainerState::Unknown => "unknown",
-    }
 }
 
 /// Applies a delta patch; stale revisions are ignored.
@@ -282,8 +265,37 @@ pub fn tray_summary(containers: &[Container]) -> (usize, Vec<(String, String)>) 
 }
 
 /// API 1.42 (Docker 23) made `volume prune` remove only anonymous volumes by default.
-pub fn prune_removes_named_volumes(api_version: Option<&str>) -> bool {
-    engine::prune_removes_named_volumes(api_version)
+/// What a container prune removes: a container that is neither running, restarting
+/// nor paused.
+pub fn prunable_container(c: &Container) -> bool {
+    !is_running(c) && c.state != ContainerState::Paused
+}
+
+/// The dangling images a prune of dangling images removes: those no container uses.
+/// One whose containers the daemon did not count is included, so the estimate errs high.
+pub fn prunable_dangling_images(images: &[Image]) -> Vec<&Image> {
+    images
+        .iter()
+        .filter(|i| i.dangling && matches!(i.containers, None | Some(0)))
+        .collect()
+}
+
+/// The custom networks no container in `users` is attached to.
+pub fn unused_networks<'a>(networks: &'a [Network], users: &[Container]) -> Vec<&'a Network> {
+    let used = usage_counts(users, |c| &c.networks);
+    networks
+        .iter()
+        .filter(|n| !n.builtin && !used.contains_key(n.name.as_str()))
+        .collect()
+}
+
+/// The volumes no container in `users` mounts.
+pub fn unused_volumes<'a>(volumes: &'a [Volume], users: &[Container]) -> Vec<&'a Volume> {
+    let used = usage_counts(users, |c| &c.volumes);
+    volumes
+        .iter()
+        .filter(|v| !used.contains_key(v.name.as_str()))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,7 +324,7 @@ pub struct CleanupForm {
 
 impl CleanupForm {
     pub fn new(api_version: Option<&str>) -> Self {
-        let legacy_volumes = prune_removes_named_volumes(api_version);
+        let legacy_volumes = engine::prune_removes_named_volumes(api_version);
         Self {
             containers: true,
             networks: true,
@@ -326,7 +338,7 @@ impl CleanupForm {
     }
 
     pub fn sync_api(&mut self, api_version: Option<&str>) {
-        let legacy = prune_removes_named_volumes(api_version);
+        let legacy = engine::prune_removes_named_volumes(api_version);
         if legacy && !self.legacy_volumes {
             // Never carry an anonymous-only default across to a legacy daemon where it
             // would delete named volumes without consent.
@@ -447,31 +459,23 @@ pub fn cleanup_preview(snap: &Snapshot, form: &CleanupForm, t: Tr) -> CleanupPre
     let stopped = snap
         .containers
         .iter()
-        .filter(|c| !is_running(c) && c.state != ContainerState::Paused)
+        .filter(|c| prunable_container(c))
         .count();
 
+    // The containers left once the stopped ones are removed (when that step is on).
     let kept_containers: Vec<Container> = if form.containers {
         snap.containers
             .iter()
-            .filter(|c| is_running(c) || c.state == ContainerState::Paused)
+            .filter(|c| !prunable_container(c))
             .cloned()
             .collect()
     } else {
         snap.containers.clone()
     };
 
-    let used_nets = usage_counts(&kept_containers, |c| &c.networks);
-    let unused_nets = snap
-        .networks
-        .iter()
-        .filter(|n| !n.builtin && !used_nets.contains_key(n.name.as_str()))
-        .count();
+    let unused_nets = unused_networks(&snap.networks, &kept_containers).len();
 
-    let dangling: Vec<_> = snap
-        .images
-        .iter()
-        .filter(|i| i.dangling && i.containers <= 0.0)
-        .collect();
+    let dangling = prunable_dangling_images(&snap.images);
     let dangling_text = if dangling.is_empty() {
         t.cleanup_count(0)
     } else {
@@ -482,11 +486,11 @@ pub fn cleanup_preview(snap: &Snapshot, form: &CleanupForm, t: Tr) -> CleanupPre
     let tagged_known = snap
         .images
         .iter()
-        .any(|i| !i.dangling && i.containers >= 0.0);
+        .any(|i| !i.dangling && i.containers.is_some());
     let tagged: Vec<_> = snap
         .images
         .iter()
-        .filter(|i| !i.dangling && i.containers == 0.0)
+        .filter(|i| !i.dangling && i.containers == Some(0))
         .collect();
     let tagged_text = if !tagged_known && snap.images.iter().any(|i| !i.dangling) {
         "—".to_owned()
@@ -497,12 +501,7 @@ pub fn cleanup_preview(snap: &Snapshot, form: &CleanupForm, t: Tr) -> CleanupPre
         t.cleanup_count_size(tagged.len(), &format_bytes(size))
     };
 
-    let used_vols = usage_counts(&kept_containers, |c| &c.volumes);
-    let unused_vols: Vec<&Volume> = snap
-        .volumes
-        .iter()
-        .filter(|v| !used_vols.contains_key(v.name.as_str()))
-        .collect();
+    let unused_vols = unused_volumes(&snap.volumes, &kept_containers);
 
     let (volumes_text, named_text) = if form.legacy_volumes {
         (format_volume_group(&unused_vols, t), String::new())
@@ -555,6 +554,8 @@ pub fn cleanup_notice(report: &CleanupReport, t: Tr) -> (NoticeKind, String) {
                 err,
             ),
         )
+    } else if report.total_deleted() == 0 && report.reclaimed <= 0.0 {
+        (NoticeKind::Success, t.cleanup_nothing().to_owned())
     } else {
         (
             NoticeKind::Success,
@@ -706,19 +707,19 @@ pub fn meters(u: &SystemUsage, t: Tr) -> [Meter; 3] {
     let (disk_pct, disk_frac) = meter_rate(u.disk_usage, u.disk_total);
     [
         Meter {
-            label: "CPU",
+            label: t.meter_cpu(),
             amount: cpu_amount,
             percent: cpu_pct,
             fraction: cpu_frac,
         },
         Meter {
-            label: "MEM",
+            label: t.meter_memory(),
             amount: byte_pair(u.mem_usage, u.mem_total),
             percent: mem_pct,
             fraction: mem_frac,
         },
         Meter {
-            label: "DISK",
+            label: t.meter_disk(),
             amount: byte_pair(u.disk_usage, u.disk_total),
             percent: disk_pct,
             fraction: disk_frac,
@@ -799,7 +800,9 @@ pub fn skipped_settings(skipped: &[SkippedSetting]) -> Option<String> {
 }
 
 /// Whether Update can replace `c`: a compose project's containers are recreated by
-/// the stack (its Pull and Up), which keeps the project's own settings.
+/// the stack (its Pull and Up), which keeps the project's own settings. The engine
+/// refuses the same containers on its own (from their compose label, in
+/// `engine::recreate`); this decides only whether the UI offers Update.
 pub fn updatable(c: &Container) -> bool {
     c.compose.is_none()
 }
@@ -910,7 +913,7 @@ pub fn notice_text(notice: &Notice, t: Tr) -> String {
             kind,
             deleted,
             reclaimed,
-        } => t.pruned(*kind, *deleted, &format_bytes(*reclaimed as f64)),
+        } => t.pruned(*kind, *deleted, &format_bytes(*reclaimed)),
         Notice::ComposeDone { command, project } => t.compose_finished(command, project),
         Notice::Error(e) => t.error(e),
     }
@@ -1243,10 +1246,7 @@ mod tests {
             [Running, Running, Running, Idle, Idle, Idle]
         );
         v[0].state = ContainerState::Paused;
-        assert_eq!(
-            emblem_slots(&v),
-            [Running, Running, Paused, Paused, Idle, Idle]
-        );
+        assert_eq!(emblem_slots(&v), [Running, Running, Warn, Warn, Idle, Idle]);
     }
 
     #[test]
@@ -1510,6 +1510,31 @@ mod tests {
         assert_eq!(v.starting, Some(("Docker Desktop".into(), 60)));
     }
 
+    /// The Images page's Prune and Clean up count the same dangling images.
+    #[test]
+    fn a_dangling_image_a_container_uses_is_not_prunable() {
+        let image = |id: &str, dangling: bool, containers: Option<u32>| Image {
+            id: id.into(),
+            short_id: id.into(),
+            tags: Vec::new(),
+            size: 1.0,
+            created: 0.0,
+            containers,
+            dangling,
+        };
+        let images = [
+            image("free", true, Some(0)),
+            image("uncounted", true, None),
+            image("used", true, Some(1)),
+            image("tagged", false, Some(0)),
+        ];
+        let ids: Vec<_> = prunable_dangling_images(&images)
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(ids, ["free", "uncounted"]);
+    }
+
     #[test]
     fn usage_counts_count_each_container_once_per_name() {
         let mut v = sample();
@@ -1558,15 +1583,14 @@ mod tests {
 
     #[test]
     fn volume_prune_scope_follows_the_api_version() {
-        assert!(prune_removes_named_volumes(Some("1.41")));
-        assert!(!prune_removes_named_volumes(Some("1.42")));
-        assert!(!prune_removes_named_volumes(Some("1.47")));
-        assert!(!prune_removes_named_volumes(None));
+        assert!(engine::prune_removes_named_volumes(Some("1.41")));
+        assert!(!engine::prune_removes_named_volumes(Some("1.42")));
+        assert!(!engine::prune_removes_named_volumes(Some("1.47")));
+        assert!(!engine::prune_removes_named_volumes(None));
     }
 
     #[test]
     fn formats_ids_and_times() {
-        assert_eq!(short_id("sha256:0123456789abcdef"), "0123456789ab");
         let t = Tr(Lang::En);
         assert_eq!(relative_time(100.0, 130.0, t), "just now");
         assert_eq!(relative_time(0.0, 7_200.0, t), "2 hours ago");
@@ -1751,7 +1775,7 @@ mod tests {
         let pruned = Notice::Pruned {
             kind: PruneKind::Images,
             deleted: 3,
-            reclaimed: 2048,
+            reclaimed: 2048.0,
         };
         assert_eq!(
             notice_text(&pruned, Tr(Lang::Ja)),
@@ -1861,7 +1885,7 @@ mod tests {
                     tags: vec![],
                     size: 10e6,
                     created: 0.0,
-                    containers: 0.0,
+                    containers: Some(0),
                     dangling: true,
                 },
                 crate::dto::Image {
@@ -1870,7 +1894,7 @@ mod tests {
                     tags: vec!["unused:1".into()],
                     size: 25e6,
                     created: 0.0,
-                    containers: 0.0,
+                    containers: Some(0),
                     dangling: false,
                 },
             ],
@@ -1972,6 +1996,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(cleanup_notice(&ok, t).0, NoticeKind::Success);
+        assert_eq!(
+            cleanup_notice(&CleanupReport::default(), t),
+            (NoticeKind::Success, t.cleanup_nothing().to_owned())
+        );
         let partial = CleanupReport {
             containers_deleted: 1,
             reclaimed: 5e6,

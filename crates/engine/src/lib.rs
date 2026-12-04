@@ -28,6 +28,14 @@ pub use target::{
 };
 
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How long the client waits for any one request to the daemon. When it runs out,
+/// bollard's `RequestTimeoutError` is classified as [`EngineError::Transport`] (the
+/// daemon stopped answering). Most operations are also bounded as a whole by an
+/// operation timeout of the same length in `ops.rs`, whose timer starts first and
+/// ends as [`EngineError::Timeout`].
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A connected engine. Cheap to clone.
 #[derive(Clone)]
@@ -51,14 +59,15 @@ impl Engine {
                             &tls.key,
                             &tls.cert,
                             &tls.ca,
-                            120,
+                            REQUEST_TIMEOUT.as_secs(),
                             bollard::API_DEFAULT_VERSION,
                         )
                     })
                     .await
                     .map_err(|e| EngineError::Local(format!("TLS init task failed: {e}")))?
                 }
-                None => bollard::Docker::connect_with_host(&target.host),
+                None => bollard::Docker::connect_with_host(&target.host)
+                    .map(|d| d.with_timeout(REQUEST_TIMEOUT)),
             };
             let docker = raw
                 .map_err(|e| EngineError::classify(e, &target))?
@@ -96,10 +105,6 @@ impl Engine {
 
     pub fn target(&self) -> &ConnectTarget {
         &self.target
-    }
-
-    pub fn api_version(&self) -> &str {
-        &self.api_version
     }
 
     fn err(&self, e: bollard::errors::Error) -> EngineError {

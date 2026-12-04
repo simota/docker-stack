@@ -1,4 +1,4 @@
-//! The fixed set of operations the UI may run (design doc §4). There is no generic
+//! The fixed set of operations the UI may run (see AGENTS.md). There is no generic
 //! Docker API passthrough: the socket is root-equivalent.
 
 use engine::{ExecInput, ResourceKind, TtySize};
@@ -217,7 +217,7 @@ pub fn run_container(app: &Backend, form: &RunForm) -> R<()> {
         Op::Run(image),
         start,
         move |app, id: String| {
-            let short = id[..id.len().min(12)].to_owned();
+            let short = engine::short_id(&id).to_owned();
             state::notice(app, Notice::RunStarted { label, id: short });
         },
     )
@@ -363,22 +363,8 @@ pub fn remove_network(app: &Backend, id: String) -> R<()> {
     )
 }
 
-/// `name` trimmed, if it is a valid volume or network name.
-pub(crate) fn valid_name(name: &str) -> Option<String> {
-    let name = name.trim();
-    let ok = !name.is_empty()
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
-    ok.then(|| name.to_owned())
-}
-
 pub fn create_volume(app: &Backend, name: &str) -> R<()> {
-    let name = valid_name(name).ok_or_else(|| refused(Refusal::BadName))?;
+    let name = run_spec::valid_name(name).ok_or_else(|| refused(Refusal::BadName))?;
     let engine = app.state().engine()?;
     let (key, what) = (
         OpKey::NewVolume(name.clone()),
@@ -389,7 +375,7 @@ pub fn create_volume(app: &Backend, name: &str) -> R<()> {
 }
 
 pub fn create_network(app: &Backend, name: &str) -> R<()> {
-    let name = valid_name(name).ok_or_else(|| refused(Refusal::BadName))?;
+    let name = run_spec::valid_name(name).ok_or_else(|| refused(Refusal::BadName))?;
     let engine = app.state().engine()?;
     let (key, what) = (
         OpKey::NewNetwork(name.clone()),
@@ -399,23 +385,16 @@ pub fn create_network(app: &Backend, name: &str) -> R<()> {
     state::run_op(app, key, &[ResourceKind::Network], what, start, |_, ()| {})
 }
 
-const ALL_RESOURCES: &[ResourceKind] = &[
-    ResourceKind::Container,
-    ResourceKind::Image,
-    ResourceKind::Volume,
-    ResourceKind::Network,
-];
-
 pub fn prune(app: &Backend, kind: PruneKind) -> R<()> {
     let engine = app.state().engine()?;
     let start = move || engine.prune(kind.into());
     state::run_op(
         app,
         OpKey::Prune,
-        ALL_RESOURCES,
+        &state::LISTED_KINDS,
         Op::Prune(kind),
         start,
-        // `run_op` re-lists ALL once the prune is done and, since ALL includes images,
+        // `run_op` re-lists every kind once the prune is done and, since that includes images,
         // re-reads disk usage too: build cache has no events, so that is what updates
         // the DISK meter now.
         move |app, r: engine::PruneReport| {
@@ -424,7 +403,7 @@ pub fn prune(app: &Backend, kind: PruneKind) -> R<()> {
                 Notice::Pruned {
                     kind,
                     deleted: r.deleted,
-                    reclaimed: r.reclaimed,
+                    reclaimed: r.reclaimed as f64,
                 },
             );
         },
@@ -443,7 +422,7 @@ pub fn cleanup(app: &Backend, scope: CleanupScope) -> R<()> {
     state::run_op(
         app,
         OpKey::Prune,
-        ALL_RESOURCES,
+        &state::LISTED_KINDS,
         Op::Cleanup,
         start,
         move |app, r: engine::CleanupReport| {
@@ -453,10 +432,8 @@ pub fn cleanup(app: &Backend, scope: CleanupScope) -> R<()> {
 }
 
 pub fn pull(app: &Backend, reference: &str) -> R<()> {
-    let reference = reference.trim().to_owned();
-    if reference.is_empty() || reference.chars().any(char::is_whitespace) {
-        return Err(refused(Refusal::BadImageReference));
-    }
+    let reference =
+        run_spec::image_reference(reference).ok_or(refused(Refusal::BadImageReference))?;
     state::pull(app, app.state().engine()?, reference)
 }
 
@@ -480,8 +457,8 @@ pub fn dismiss_compose(app: &Backend, project: &str) {
 }
 
 pub fn subscribe_logs(app: &Backend, id: String) -> R<u32> {
-    // Fetch as much history as the view will keep, bounded to keep the first batch sane.
-    let tail = app.config().log_lines().min(10_000) as usize;
+    // As much history as the view keeps, up to LOG_HISTORY_MAX.
+    let tail = app.config().log_lines().min(crate::config::LOG_HISTORY_MAX) as usize;
     let engine = app.state().engine()?;
     let ui = app.clone();
     Ok(app.streams().logs(engine, id, tail, move |sub| {
@@ -573,7 +550,7 @@ mod tests {
 
     use super::{
         Refusal, UiError, UpdateOutcome, copy_name, each, env_key, resolve_target_for_context,
-        update_outcome, valid_name,
+        update_outcome,
     };
     use crate::config::{Config, ConfigStore};
 
@@ -593,15 +570,7 @@ mod tests {
             "web-copy-3"
         );
         assert_eq!(copy_name("", &taken(&["web"])), "");
-        assert!(valid_name(&copy_name("shop-web-1", &[])).is_some());
-    }
-
-    #[test]
-    fn resource_names_are_validated() {
-        assert_eq!(valid_name(" data_1 ").as_deref(), Some("data_1"));
-        for bad in ["", "-x", "a b", "a/b"] {
-            assert_eq!(valid_name(bad), None, "{bad:?}");
-        }
+        assert!(crate::run_spec::valid_name(&copy_name("shop-web-1", &[])).is_some());
     }
 
     #[test]
@@ -648,7 +617,6 @@ mod tests {
 
     #[tokio::test]
     async fn use_context_resolves_directly_and_config_store_releases_mem_lock_during_disk_save() {
-        // A-003, A-006 / R-03 + P-011
         let lookups = Arc::new(AtomicUsize::new(0));
         let find = |n: &str| {
             lookups.fetch_add(1, Ordering::SeqCst);

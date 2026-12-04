@@ -47,7 +47,12 @@ pub struct StackMap {
 }
 
 /// The map of compose project `project` from the engine's containers and networks.
-pub fn stack_map(project: &str, containers: &[DockerContainer], networks: &[Network]) -> StackMap {
+pub fn stack_map(
+    project: &str,
+    containers: &[DockerContainer],
+    networks: &[Network],
+    t: Tr,
+) -> StackMap {
     let mut members: Vec<&DockerContainer> = containers
         .iter()
         .filter(|c| c.compose.as_ref().is_some_and(|l| l.project == project))
@@ -67,7 +72,7 @@ pub fn stack_map(project: &str, containers: &[DockerContainer], networks: &[Netw
             .iter()
             .map(|&name| MapNetwork {
                 name: name.to_owned(),
-                detail: network_detail(networks.iter().find(|n| n.name == name)),
+                detail: network_detail(networks.iter().find(|n| n.name == name), t),
             })
             .collect(),
         ..Default::default()
@@ -107,9 +112,9 @@ fn service_state(c: &DockerContainer) -> ServiceState {
     }
 }
 
-fn network_detail(n: Option<&Network>) -> String {
+fn network_detail(n: Option<&Network>, t: Tr) -> String {
     match n {
-        Some(n) if n.internal => format!("{} · internal", n.driver),
+        Some(n) if n.internal => format!("{} · {}", n.driver, t.internal()),
         Some(n) => n.driver.clone(),
         None => String::new(),
     }
@@ -407,7 +412,12 @@ mod tests {
             ),
         ];
         let networks = [network("shop_default", false), network("shop_back", true)];
-        let map = stack_map("shop", &containers, &networks);
+        let map = stack_map(
+            "shop",
+            &containers,
+            &networks,
+            Tr(super::super::i18n::Lang::En),
+        );
 
         // Services by name; the other stack is left out.
         let names: Vec<_> = map.services.iter().map(|s| s.name.as_str()).collect();

@@ -162,7 +162,7 @@ pub fn vrule(px: f32, color: Role) -> Container {
 }
 
 /// A pane beside a list: `fraction` of the row's width (at least `min` px), its
-/// children stacked vertically after a dividing line on its left.
+/// children laid out in a row (in practice a dividing line, then a column).
 pub fn side_pane(fraction: f32, min: f32) -> Container {
     Container::new(side_pane_style(fraction, min))
 }

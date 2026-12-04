@@ -321,7 +321,6 @@ fn compose_up_down() {
 
 #[test]
 fn dropping_exec_session_terminates_container_shell() {
-    // A-001 / R-10
     let Some(engine) = live() else { return };
     ensure_image(&engine, "alpine:3.20");
     let name = format!("ds-live-exec-drop-{}", std::process::id());

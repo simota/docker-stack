@@ -25,7 +25,7 @@ use super::stack_map::{self, MapSheet};
 use super::{Act, Ctx, Page, tokens, widgets};
 use crate::backend::{Backend, UiEvent};
 use crate::commands;
-use crate::config::{LOG_LINES_MAX, LOG_LINES_MIN, LanguagePref, ThemePref};
+use crate::config::{Config, LOG_LINES_MAX, LOG_LINES_MIN, LanguagePref, ThemePref};
 use crate::dto::{
     ComposeCommand, ConnState, Container, ContainerAction, ContainerState, ExecOutput, ExecShell,
     Freshness, InspectKind, LogEnd, LogStream, OpKey, PruneKind, RestartChoice, RunForm, RunResult,
@@ -36,29 +36,45 @@ use crate::run_spec;
 /// Height of the compose output under the containers list.
 const COMPOSE_HEIGHT: f32 = 190.0;
 use tokens::{GROUP_BUTTON, ICON_BUTTON, LIST_ROW};
-/// Room for a running container's seven icon buttons (the table puts 4 px between
-/// buttons and 8 px at each side of a cell).
-const ACTIONS_WIDTH: f32 = 7.0 * ICON_BUTTON + 6.0 * tokens::SPACE_1 + 2.0 * tokens::SPACE_3;
+/// The width of `n` icon buttons in a cell (the table puts 4 px between buttons and
+/// 8 px at each side of a cell).
+const fn buttons_width(n: usize) -> f32 {
+    let n = if n == 0 { 1.0 } else { n as f32 };
+    n * ICON_BUTTON + (n - 1.0) * tokens::SPACE_1 + 2.0 * tokens::SPACE_3
+}
+
+/// Room for a running container's seven icon buttons; they are wider than the
+/// column's title, so it needs no more.
+const ACTIONS_WIDTH: f32 = buttons_width(7);
 
 /// The width of a list's last column for `n` icon buttons, with room for its title.
 fn actions_width(n: usize) -> f32 {
-    let n = n.max(1) as f32;
-    n * ICON_BUTTON + (n - 1.0) * tokens::SPACE_1 + 2.0 * tokens::SPACE_3 + tokens::SPACE_3
+    buttons_width(n) + tokens::SPACE_3
 }
 
-/// What a row button does, for its tooltip (Docker's own verbs stay in English).
+/// The theme and language choices in Settings, in the order of their segments.
+const THEME_SEGMENTS: [ThemePref; 3] = [ThemePref::System, ThemePref::Light, ThemePref::Dark];
+const LANGUAGE_SEGMENTS: [LanguagePref; 3] =
+    [LanguagePref::System, LanguagePref::En, LanguagePref::Ja];
+
+/// The segment that shows `value`.
+fn segment_of<T: PartialEq>(segments: &[T], value: T) -> usize {
+    segments.iter().position(|s| *s == value).unwrap_or(0)
+}
+
+/// What a row button does, for its tooltip.
 fn action_name(t: crate::ui::i18n::Tr, action: &str) -> String {
     match action {
         "logs" => t.tab_logs().to_owned(),
         "remove" => t.remove().to_owned(),
-        "start" => "Start".into(),
-        "stop" => "Stop".into(),
-        "pause" => "Pause".into(),
-        "resume" => "Resume".into(),
-        "restart" => "Restart".into(),
-        "kill" => "Kill".into(),
-        "exec" => "Exec".into(),
-        "inspect" => "Inspect".into(),
+        "start" => t.verb_start().to_owned(),
+        "stop" => t.verb_stop().to_owned(),
+        "pause" => t.verb_pause().to_owned(),
+        "resume" => t.verb_resume().to_owned(),
+        "restart" => t.verb_restart().to_owned(),
+        "kill" => t.verb_kill().to_owned(),
+        "exec" => t.verb_exec().to_owned(),
+        "inspect" => t.verb_inspect().to_owned(),
         "run" => t.run().to_owned(),
         other => other.into(),
     }
@@ -451,8 +467,8 @@ impl Note {
     }
 }
 
-/// A list beside a pane: returns the column the list goes in. The pane is added
-/// to the returned row's parent with [`side_pane`].
+/// A list beside a pane: returns the row that holds both (`body`) and the column the
+/// list goes in. The pane is added to `body` with [`side_pane`].
 fn split(tree: &mut UiTree, root: WidgetId) -> (WidgetId, WidgetId) {
     let body = tree.insert(Some(root), widgets::fill_row(0.0));
     let list = tree.insert(Some(body), widgets::fill_column(tokens::SPACE_3, 0.0));
@@ -835,7 +851,7 @@ impl ContainersView {
         let n = self.selected_containers(cx).len();
         self.bulk.sync(cx, &self.table, n);
         self.sync_lifecycle_buttons(cx);
-        self.refresh_actions(cx);
+        self.refresh_compose_note(cx);
         self.refresh_compose(cx);
         let selected = match self.selected_row() {
             Some(Row::Container { id, .. }) => self.container(cx, id).cloned(),
@@ -972,7 +988,8 @@ impl ContainersView {
         cx.attempt(r);
     }
 
-    fn refresh_actions(&mut self, cx: &mut Ctx) {
+    /// Says why the stack buttons are disabled when `docker compose` is missing.
+    fn refresh_compose_note(&mut self, cx: &mut Ctx) {
         let stacks = self.rows.iter().any(|r| matches!(r, Row::Group { .. }));
         let notice = if stacks && cx.snap.compose_available == Some(false) {
             cx.t.compose_missing()
@@ -1105,7 +1122,7 @@ impl ContainersView {
                 .snap
                 .containers
                 .iter()
-                .filter(|c| !model::is_running(c) && c.state != ContainerState::Paused)
+                .filter(|c| model::prunable_container(c))
                 .count();
             if stopped == 0 {
                 cx.toast(t.no_stopped());
@@ -1205,7 +1222,7 @@ impl ContainersView {
                         return cx.confirm(
                             &t.compose_down_title(project),
                             t.compose_down_body(),
-                            "Down",
+                            t.verb_down(),
                             Act::Compose(project.clone(), ComposeCommand::Down),
                         );
                     }
@@ -1216,8 +1233,12 @@ impl ContainersView {
                         return self.refresh(cx);
                     }
                     "map" => {
-                        let map =
-                            stack_map::stack_map(project, &cx.snap.containers, &cx.snap.networks);
+                        let map = stack_map::stack_map(
+                            project,
+                            &cx.snap.containers,
+                            &cx.snap.networks,
+                            t,
+                        );
                         self.map = Some(MapSheet::open(cx.tree, t, project, &map));
                         return;
                     }
@@ -1242,17 +1263,19 @@ impl ContainersView {
             self.table.clear_selection(cx.tree);
             self.run_pane.hide(cx);
             self.refresh(cx);
-        } else if shortcut == Shortcut::key(Key::Delete)
-            && cx.connected()
-            && let Some(Row::Container { id, .. }) = self.selected_row().cloned()
-            && let Some(c) = self.container(cx, &id).cloned()
-        {
-            ask_remove(&c, cx);
+        } else if shortcut == Shortcut::key(Key::Delete) && cx.connected() {
+            // As on the other lists: one selected container is asked about by name,
+            // several together.
+            let selected = self.selected_containers(cx);
+            match selected.as_slice() {
+                [] => {}
+                [c] => ask_remove(c, cx),
+                _ => ask_remove_many(&selected, cx),
+            }
         }
     }
 }
 
-/// Confirms, then removes `c` with its anonymous volumes (stopping it first if needed).
 /// Asks before updating `c` to the newest image of its tag, or says how a stack's
 /// container is updated instead.
 fn ask_update(c: &Container, cx: &mut Ctx) {
@@ -1294,6 +1317,7 @@ fn ask_networks(c: &Container, cx: &mut Ctx) {
     );
 }
 
+/// Confirms, then removes `c` with its anonymous volumes (stopping it first if needed).
 fn ask_remove(c: &Container, cx: &mut Ctx) {
     let t = cx.t;
     let running = model::is_running(c);
@@ -1344,7 +1368,8 @@ fn container_grid_row(row: &Row, cx: &Ctx, updates: &HashMap<String, Freshness>)
     let connected = cx.connected();
     let button =
         |action: &'static str, icon: &VectorIcon| row_button(t, action, icon).enabled(connected);
-    const ACTIONS: usize = 4;
+    /// The column that holds the row's buttons.
+    const ACTIONS_COLUMN: usize = 4;
     let stack_busy = |project: &str| {
         !connected
             || cx.snap.compose_available != Some(true)
@@ -1371,12 +1396,12 @@ fn container_grid_row(row: &Row, cx: &Ctx, updates: &HashMap<String, Freshness>)
                 CellButton::new("map")
                     .label(t.network_map())
                     .height(GROUP_BUTTON),
-                compose("up", "Up", busy),
-                compose("start", "Start", busy),
-                compose("restart", "Restart", busy),
-                compose("stop", "Stop", busy),
-                compose("pull", "Pull", busy),
-                compose("down", "Down", busy),
+                compose("up", t.verb_up(), busy),
+                compose("start", t.verb_start(), busy),
+                compose("restart", t.verb_restart(), busy),
+                compose("stop", t.verb_stop(), busy),
+                compose("pull", t.verb_pull(), busy),
+                compose("down", t.verb_down(), busy),
             ];
             let tone = if *running == *total {
                 Tone::Success
@@ -1419,7 +1444,13 @@ fn container_grid_row(row: &Row, cx: &Ctx, updates: &HashMap<String, Freshness>)
                     button("restart", &i.restart),
                 ]
             } else {
-                vec![button("start", &i.play), button("restart", &i.restart)]
+                // A dead or removing container cannot be started; Start selected leaves
+                // it out by the same rule.
+                let startable = model::startable(c);
+                vec![
+                    button("start", &i.play).enabled(connected && startable),
+                    button("restart", &i.restart).enabled(connected && startable),
+                ]
             };
             if busy {
                 buttons = buttons.into_iter().map(|b| b.enabled(false)).collect();
@@ -1430,7 +1461,7 @@ fn container_grid_row(row: &Row, cx: &Ctx, updates: &HashMap<String, Freshness>)
             GridRow::new(
                 row.key(),
                 vec![
-                    model::state_label(c.state).to_owned(),
+                    t.container_state(c.state).to_owned(),
                     name,
                     c.image.clone(),
                     c.status.clone(),
@@ -1438,10 +1469,10 @@ fn container_grid_row(row: &Row, cx: &Ctx, updates: &HashMap<String, Freshness>)
                 ],
             )
             .look(0, CellLook::StrongOutlinedBadge(state_tone(c.state)))
-            .detail(1, &c.id[..c.id.len().min(12)])
+            .detail(1, engine::short_id(&c.id))
             .detail(2, c.ports.join(", "))
             .detail(3, model::freshness_note(updates.get(&c.id), t))
-            .buttons(ACTIONS, buttons)
+            .buttons(ACTIONS_COLUMN, buttons)
         }
     }
 }
@@ -1915,7 +1946,7 @@ impl Detail {
         let Some(c) = c else {
             return;
         };
-        let (text, tone) = (model::state_label(c.state), state_tone(c.state));
+        let (text, tone) = (cx.t.container_state(c.state), state_tone(c.state));
         cx.tree.update::<Tag, _>(self.state, |tag, ucx| {
             if tag.text() != text {
                 tag.set_text(ucx, text);
@@ -2372,7 +2403,7 @@ impl Detail {
 
 // ---- resource lists ----
 
-/// A resource list whose rows end in buttons (see [`List::ACTIONS`]).
+/// A resource list whose rows end in buttons (see [`List::actions_column`]).
 struct List {
     empty: Note,
     table: Grid,
@@ -2883,7 +2914,12 @@ impl ImagesView {
                 } else {
                     i.tags.join(", ")
                 };
-                let users = i.containers as usize;
+                // The daemon may not count an image's containers: say so, not "Unused".
+                let usage = match i.containers {
+                    Some(n) => usage_text(cx, n as usize),
+                    None => "—".to_owned(),
+                };
+                let users = i.containers.unwrap_or(0) as usize;
                 GridRow::new(
                     i.id.clone(),
                     vec![
@@ -2891,7 +2927,7 @@ impl ImagesView {
                         i.short_id.clone(),
                         model::format_bytes(i.size),
                         model::relative_time(i.created, now, t),
-                        usage_text(cx, users),
+                        usage,
                         String::new(),
                     ],
                 )
@@ -2977,7 +3013,7 @@ impl ImagesView {
             return;
         }
         if src == self.prune {
-            let dangling: Vec<_> = cx.snap.images.iter().filter(|i| i.dangling).collect();
+            let dangling = model::prunable_dangling_images(&cx.snap.images);
             if dangling.is_empty() {
                 return cx.toast(t.no_dangling());
             }
@@ -2995,7 +3031,9 @@ impl ImagesView {
     fn shortcut(&mut self, shortcut: Shortcut, cx: &mut Ctx) {
         match self.list.shortcut(shortcut, cx) {
             Some(ListKey::Clear) => {
+                // Esc closes whichever pane is beside the list, as on Containers.
                 self.inspect.hide(cx);
+                self.run_pane.hide(cx);
                 self.sync_bulk_buttons(cx);
             }
             Some(ListKey::RemoveOne) => self.act("remove", cx),
@@ -3030,7 +3068,7 @@ impl ImagesView {
             self.inspect
                 .open(InspectKind::Image, img.id.clone(), &label, cx);
         } else if action == "remove" {
-            let in_use = img.containers > 0.0;
+            let in_use = img.in_use();
             let body = if in_use {
                 t.remove_image_in_use(&label)
             } else {
@@ -3055,7 +3093,7 @@ impl ImagesView {
             .images
             .iter()
             .filter(|i| keys.contains(&i.id))
-            .map(|i| (i.id.clone(), i.containers > 0.0))
+            .map(|i| (i.id.clone(), i.in_use()))
             .collect();
         if images.is_empty() {
             return;
@@ -3140,13 +3178,6 @@ impl VolumesView {
     fn sync_bulk_buttons(&mut self, cx: &mut Ctx) {
         let n = self.list.table.selected_keys(cx.tree).len();
         self.bulk.sync(cx, &self.list.table, n);
-    }
-
-    fn api_version(cx: &Ctx) -> Option<String> {
-        match &cx.snap.conn {
-            ConnState::Connected { info } => Some(info.api_version.clone()),
-            _ => None,
-        }
     }
 
     fn refresh(&mut self, cx: &mut Ctx) {
@@ -3242,13 +3273,10 @@ impl VolumesView {
             return;
         }
         if src == self.prune {
-            let used = model::usage_counts(&cx.snap.containers, |c| &c.volumes);
-            let all = model::prune_removes_named_volumes(Self::api_version(cx).as_deref());
-            let targets: Vec<_> = cx
-                .snap
-                .volumes
-                .iter()
-                .filter(|v| !used.contains_key(v.name.as_str()) && (all || v.anonymous))
+            let all = engine::prune_removes_named_volumes(model::snapshot_api_version(cx.snap));
+            let targets: Vec<_> = model::unused_volumes(&cx.snap.volumes, &cx.snap.containers)
+                .into_iter()
+                .filter(|v| all || v.anonymous)
                 .collect();
             if targets.is_empty() {
                 return cx.toast(t.no_unused_volumes());
@@ -3313,11 +3341,11 @@ impl VolumesView {
         let body = if in_use > 0 {
             format!(
                 "{} {}",
-                t.remove_volume_body(),
+                t.remove_volumes_body(),
                 t.remove_volumes_in_use(in_use)
             )
         } else {
-            t.remove_volume_body().to_owned()
+            t.remove_volumes_body().to_owned()
         };
         cx.confirm(
             &t.remove_volumes_title(names.len()),
@@ -3364,7 +3392,7 @@ impl NetworksView {
                 TableColumn::new(t.col_usage(), 110.0)
                     .font_family(widgets::MONO)
                     .sort(ColumnSort::Text),
-                TableColumn::new("ID", 130.0)
+                TableColumn::new(t.col_id(), 130.0)
                     .font_family(widgets::MONO)
                     .sort(ColumnSort::Text),
                 List::actions_column(t, actions_width(2)),
@@ -3423,7 +3451,7 @@ impl NetworksView {
                         n.scope.clone(),
                         flags.join(", "),
                         usage_text(cx, users),
-                        model::short_id(&n.id).to_owned(),
+                        engine::short_id(&n.id).to_owned(),
                         String::new(),
                     ],
                 )
@@ -3496,14 +3524,8 @@ impl NetworksView {
         if m.downcast_ref::<ButtonClicked>().is_none() {
             return;
         }
-        let used = model::usage_counts(&cx.snap.containers, |c| &c.networks);
         if src == self.prune {
-            let n = cx
-                .snap
-                .networks
-                .iter()
-                .filter(|n| !n.builtin && !used.contains_key(n.name.as_str()))
-                .count();
+            let n = model::unused_networks(&cx.snap.networks, &cx.snap.containers).len();
             if n == 0 {
                 return cx.toast(t.no_unused_networks());
             }
@@ -3667,29 +3689,21 @@ impl SettingsView {
 
         let appearance = section(cx, left, t.appearance());
         let row = aligned_field(cx, appearance, t.theme());
-        let theme_index = match cx.config.theme {
-            ThemePref::System => 0,
-            ThemePref::Light => 1,
-            ThemePref::Dark => 2,
-        };
+        let theme_index = segment_of(&THEME_SEGMENTS, cx.config.theme);
         let theme = cx.tree.insert(
             Some(row),
             SegmentedControl::new(
-                [t.theme_system(), t.theme_light(), t.theme_dark()],
+                [t.follow_system(), t.theme_light(), t.theme_dark()],
                 SegmentMode::SelectOne,
             )
             .with_selected(&[theme_index]),
         );
         let row = aligned_field(cx, appearance, t.language());
-        let lang_index = match cx.config.language {
-            LanguagePref::System => 0,
-            LanguagePref::En => 1,
-            LanguagePref::Ja => 2,
-        };
+        let lang_index = segment_of(&LANGUAGE_SEGMENTS, cx.config.language);
         let language = cx.tree.insert(
             Some(row),
             SegmentedControl::new(
-                [t.theme_system(), "English", "日本語"],
+                [t.follow_system(), "English", "日本語"],
                 SegmentMode::SelectOne,
             )
             .with_selected(&[lang_index]),
@@ -3702,9 +3716,11 @@ impl SettingsView {
 
         let logs = section(cx, left, t.logs());
         let row = field(cx, logs, t.log_lines());
-        let log_lines = cx
-            .tree
-            .insert(Some(row), TextField::new("10000", tokens::FIELD_NUMBER));
+        let default_lines = Config::default().log_lines.to_string();
+        let log_lines = cx.tree.insert(
+            Some(row),
+            TextField::new(&default_lines, tokens::FIELD_NUMBER),
+        );
         cx.tree.set_accessible_label(log_lines, t.log_lines());
         let lines = cx.config.log_lines.to_string();
         cx.tree
@@ -3813,11 +3829,11 @@ impl SettingsView {
         if src == self.theme
             && let Some(SelectionChanged(i)) = m.downcast_ref::<SelectionChanged>()
         {
-            config.theme = [ThemePref::System, ThemePref::Light, ThemePref::Dark][*i];
+            config.theme = THEME_SEGMENTS[*i];
         } else if src == self.language
             && let Some(SelectionChanged(i)) = m.downcast_ref::<SelectionChanged>()
         {
-            config.language = [LanguagePref::System, LanguagePref::En, LanguagePref::Ja][*i];
+            config.language = LANGUAGE_SEGMENTS[*i];
         } else if src == self.tray
             && let Some(CheckboxChanged(state)) = m.downcast_ref::<CheckboxChanged>()
         {
@@ -3835,7 +3851,7 @@ impl SettingsView {
                 .map(|f| f.text().trim().to_owned())
                 .unwrap_or_default();
             match text.parse::<u32>() {
-                Ok(n) => config.log_lines = n.clamp(LOG_LINES_MIN, LOG_LINES_MAX),
+                Ok(n) => config.log_lines = crate::config::clamp_log_lines(n),
                 Err(_) => return cx.toast(cx.t.log_lines_range(LOG_LINES_MIN, LOG_LINES_MAX)),
             }
             let shown = config.log_lines.to_string();
@@ -4078,6 +4094,38 @@ mod tests {
             compose: None,
             networks: Vec::new(),
             volumes: Vec::new(),
+        }
+    }
+
+    /// A row offers Start (and Restart) only where Start selected would act too.
+    #[test]
+    fn a_row_offers_start_only_to_a_startable_container() {
+        let mut f = Fixture::new();
+        f.set_connected(true);
+        for state in [
+            ContainerState::Created,
+            ContainerState::Exited,
+            ContainerState::Dead,
+            ContainerState::Removing,
+            ContainerState::Unknown,
+        ] {
+            f.snap.containers = vec![running(state)];
+            let cx = f.cx();
+            let row = Row::Container {
+                id: "c1".into(),
+                nested: false,
+            };
+            let grid = container_grid_row(&row, &cx, &HashMap::new());
+            let startable = matches!(state, ContainerState::Created | ContainerState::Exited);
+            let i = icons();
+            assert_eq!(
+                grid.buttons[..2],
+                [
+                    row_button(cx.t, "start", &i.play).enabled(startable),
+                    row_button(cx.t, "restart", &i.restart).enabled(startable),
+                ],
+                "{state:?}"
+            );
         }
     }
 
@@ -4383,16 +4431,16 @@ mod tests {
     fn images_remove_the_selection_forcing_used_ones() {
         let mut f = Fixture::new();
         f.set_connected(true);
-        let image = |id: &str, containers: f64| crate::dto::Image {
+        let image = |id: &str, containers: u32| crate::dto::Image {
             id: id.into(),
             short_id: id.into(),
             tags: vec![format!("{id}:latest")],
             size: 1.0,
             created: 0.0,
-            containers,
+            containers: Some(containers),
             dangling: false,
         };
-        f.snap.images = vec![image("used", 1.0), image("free", 0.0)];
+        f.snap.images = vec![image("used", 1), image("free", 0)];
         let root = f.root;
         let mut view = ImagesView::build(root, &mut f.cx());
         view.refresh(&mut f.cx());
@@ -4542,16 +4590,16 @@ mod tests {
     fn images_take_delete_and_escape_like_containers() {
         let mut f = Fixture::new();
         f.set_connected(true);
-        let image = |id: &str, containers: f64| crate::dto::Image {
+        let image = |id: &str, containers: u32| crate::dto::Image {
             id: id.into(),
             short_id: id.into(),
             tags: vec![format!("{id}:latest")],
             size: 1.0,
             created: 0.0,
-            containers,
+            containers: Some(containers),
             dangling: false,
         };
-        f.snap.images = vec![image("used", 1.0), image("free", 0.0)];
+        f.snap.images = vec![image("used", 1), image("free", 0)];
         let root = f.root;
         let mut view = ImagesView::build(root, &mut f.cx());
         view.refresh(&mut f.cx());
@@ -4567,6 +4615,11 @@ mod tests {
         view.shortcut(escape(), &mut f.cx());
         assert!(f.tree.is_hidden(view.inspect.root));
         assert!(view.inspect.inspecting.is_none());
+
+        view.run_pane.open("free:latest", &mut f.cx());
+        assert!(!f.tree.is_hidden(view.run_pane.root));
+        view.shortcut(escape(), &mut f.cx());
+        assert!(f.tree.is_hidden(view.run_pane.root));
         assert!(view.list.table.selected_keys(&f.tree).is_empty());
     }
 
@@ -4618,6 +4671,36 @@ mod tests {
         assert_eq!(button_label(&f, view.stop_selected), "Stop selected (1)");
         assert!(f.tree.is_enabled(view.start_selected));
         assert!(f.tree.is_enabled(view.stop_selected));
+    }
+
+    /// Delete asks about the one selected container, or about all selected ones.
+    #[test]
+    fn containers_take_delete_for_the_whole_selection() {
+        let mut f = Fixture::new();
+        f.set_connected(true);
+        let mut other = running(ContainerState::Exited);
+        other.id = "c2".into();
+        other.name = "db".into();
+        f.snap.containers = vec![running(ContainerState::Running), other];
+        let root = f.root;
+        let mut view = ContainersView::build(root, BTreeSet::new(), &mut f.cx());
+        view.refresh(&mut f.cx());
+
+        select(&mut f, &mut view.table, &[0]);
+        let first = view.rows[0].key();
+        view.shortcut(delete(), &mut f.cx());
+        assert!(
+            matches!(confirmed(&f), Act::Container(id, ContainerAction::Remove { .. }) if id == first)
+        );
+        f.alerts.clear();
+
+        select(&mut f, &mut view.table, &[0, 1]);
+        view.shortcut(delete(), &mut f.cx());
+        let Act::RemoveContainers(mut removed) = confirmed(&f) else {
+            panic!("not a removal of the selection");
+        };
+        removed.sort();
+        assert_eq!(removed, [("c1".to_owned(), true), ("c2".to_owned(), false)]);
     }
 
     /// Duplicate opens the Run form on the containers page, filled in, in place of the

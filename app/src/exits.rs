@@ -112,7 +112,7 @@ impl ExitWatch {
             name: ev
                 .name
                 .clone()
-                .unwrap_or_else(|| ev.id[..ev.id.len().min(12)].to_owned()),
+                .unwrap_or_else(|| engine::short_id(&ev.id).to_owned()),
             cause,
         })
     }

@@ -5,8 +5,8 @@
 
 use crate::config::LanguagePref;
 use crate::dto::{
-    CleanupStep, ContainerAction, Field, InputProblem, Op, OpKey, PruneKind, Reason, Refusal,
-    RunResult, UiError,
+    CleanupStep, ContainerAction, ContainerState, Field, InputProblem, Op, OpKey, PruneKind,
+    Reason, Refusal, RunResult, UiError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +104,8 @@ fixed! {
     cleanup_named_volumes: "Include unused named volumes", "未使用の名前付きボリュームも含める";
     cleanup_legacy_volumes: "Unused volumes (includes named volumes on API < 1.42)", "未使用のボリューム（API 1.42 未満のため名前付きを含む）";
     cleanup_build_cache: "Unused build cache", "未使用の Build cache";
-    cleanup_named_volumes_warning: "Warning: Unused named volumes (such as database volumes of stopped stacks) will be permanently deleted and cannot be recovered.", "注意: 未使用の名前付きボリューム（down 済み Stack の DB データなど）も完全に削除され、元に戻せません。";
+    cleanup_named_volumes_warning: "Warning: Unused named volumes (such as the database volumes of stacks that are down, or whose stopped containers this cleanup removes) will be permanently deleted and cannot be recovered.", "注意: 未使用の名前付きボリューム（down 済みの Stack や、この一括削除で停止中のコンテナが削除される Stack の DB データなど）も完全に削除され、元に戻せません。";
+    cleanup_nothing: "Nothing unused to remove", "削除できる不要な項目はありませんでした";
     cleanup_estimate_hint: "Counts and sizes are estimates; shared image layers and items freed by removing stopped containers affect reclaimed space.", "件数とサイズは目安です（共有レイヤーや停止中コンテナ削除で解放される分により実際の回収量は前後します）。";
 
     context_title: "Docker context", "Docker context";
@@ -140,6 +141,21 @@ fixed! {
     logs_ended: "Log stream ended (container stopped).", "ログのストリームが終了しました（コンテナが停止しました）。";
     pull_starting: "Starting…", "開始しています…";
     stat_cpu: "CPU", "CPU";
+    meter_cpu: "CPU", "CPU";
+    meter_memory: "MEM", "MEM";
+    meter_disk: "DISK", "DISK";
+    verb_start: "Start", "Start";
+    verb_stop: "Stop", "Stop";
+    verb_restart: "Restart", "Restart";
+    verb_kill: "Kill", "Kill";
+    verb_pause: "Pause", "Pause";
+    verb_resume: "Resume", "Resume";
+    verb_exec: "Exec", "Exec";
+    verb_inspect: "Inspect", "Inspect";
+    verb_up: "Up", "Up";
+    verb_pull: "Pull", "Pull";
+    verb_down: "Down", "Down";
+    col_id: "ID", "ID";
     stat_memory: "Memory", "メモリ";
     stat_network: "Network I/O", "ネットワーク I/O";
     stat_pids: "PIDs", "PID 数";
@@ -175,7 +191,7 @@ fixed! {
     col_repo_tag: "Repository : Tag", "リポジトリ : タグ";
     col_short_id: "Short ID", "短縮 ID";
     col_size: "Size", "サイズ";
-    col_created: "Created", "作成";
+    col_created: "Created", "作成日時";
     col_usage: "Usage", "使用状況";
     remove_image_title: "Remove image?", "イメージを削除しますか？";
     no_images: "No images — pull one with the field above.", "イメージはありません。上の入力欄から Pull できます。";
@@ -185,7 +201,7 @@ fixed! {
     run_ports: "Ports, e.g. 8080:80, 127.0.0.1:5432:5432, 53/udp", "ポート（例: 8080:80, 127.0.0.1:5432:5432, 53/udp）";
     run_volumes: "Named volumes, e.g. data:/var/lib/data, cache:/cache:ro", "名前付きボリューム（例: data:/var/lib/data, cache:/cache:ro）";
     run_network: "Network (optional; bridge if empty)", "ネットワーク（省略可。空なら bridge）";
-    run_restart: "Restart", "再起動";
+    run_restart: "Restart policy", "再起動ポリシー";
     run_env: "Environment: KEY=value, one per line", "環境変数: KEY=value を 1 行に 1 つ";
     run_name_label: "Name", "名前";
     compose_output: "Compose output", "Compose の出力";
@@ -215,6 +231,7 @@ fixed! {
     col_driver: "Driver", "ドライバ";
     col_mountpoint: "Mountpoint", "マウントポイント";
     remove_volume_body: "Its data will be permanently deleted.", "中のデータは完全に削除されます。";
+    remove_volumes_body: "Their data will be permanently deleted.", "中のデータは完全に削除されます。";
     select_all: "Select all", "すべて選択";
     deselect_all: "Deselect all", "選択を解除";
     no_volumes: "No volumes — create one with the field above.", "ボリュームはありません。上の入力欄から作成できます。";
@@ -234,7 +251,7 @@ fixed! {
 
     appearance: "Appearance", "表示";
     theme: "Theme", "テーマ";
-    theme_system: "System", "システム";
+    follow_system: "System", "システム";
     theme_light: "Light", "ライト";
     theme_dark: "Dark", "ダーク";
     language: "Language", "言語";
@@ -391,6 +408,7 @@ impl Tr {
         use InputProblem as P;
         match p {
             P::BadName => self.name_rules(),
+            P::BadVolumeName { entry } => format!("{entry}: {}", self.name_rules()),
             P::HasSpaces => self.pick("no spaces allowed.".into(), "空白は使えません。".into()),
             P::UnclosedQuote(q) => self.pick(
                 format!("a {q} quote is not closed."),
@@ -755,19 +773,32 @@ impl Tr {
             (Lang::En, Op::Prune(k)) => format!("Prune {}", self.prune_noun(*k)),
             (Lang::Ja, Op::Prune(k)) => format!("{}の Prune", self.prune_noun(*k)),
             (Lang::En, Op::Cleanup) => "Clean up".into(),
-            (Lang::Ja, Op::Cleanup) => "クリーンアップ".into(),
+            (Lang::Ja, Op::Cleanup) => "一括削除".into(),
+        }
+    }
+    /// A container's state as Docker names it (the same in both languages).
+    pub fn container_state(self, state: ContainerState) -> &'static str {
+        match state {
+            ContainerState::Created => "created",
+            ContainerState::Running => "running",
+            ContainerState::Paused => "paused",
+            ContainerState::Restarting => "restarting",
+            ContainerState::Exited => "exited",
+            ContainerState::Removing => "removing",
+            ContainerState::Dead => "dead",
+            ContainerState::Unknown => "unknown",
         }
     }
     fn container_op(self, action: ContainerAction) -> &'static str {
         match (self.0, action) {
             (Lang::En, ContainerAction::Remove { .. }) => "Remove container",
             (Lang::Ja, ContainerAction::Remove { .. }) => "コンテナの削除",
-            (_, ContainerAction::Start) => "Start",
-            (_, ContainerAction::Stop) => "Stop",
-            (_, ContainerAction::Restart) => "Restart",
-            (_, ContainerAction::Kill) => "Kill",
-            (_, ContainerAction::Pause) => "Pause",
-            (_, ContainerAction::Unpause) => "Unpause",
+            (_, ContainerAction::Start) => self.verb_start(),
+            (_, ContainerAction::Stop) => self.verb_stop(),
+            (_, ContainerAction::Restart) => self.verb_restart(),
+            (_, ContainerAction::Kill) => self.verb_kill(),
+            (_, ContainerAction::Pause) => self.verb_pause(),
+            (_, ContainerAction::Unpause) => self.verb_resume(),
         }
     }
     pub fn prune_noun(self, kind: PruneKind) -> &'static str {
@@ -984,12 +1015,6 @@ impl Tr {
     }
 
     pub fn cleanup_done(self, deleted: usize, reclaimed: &str) -> String {
-        if deleted == 0 && reclaimed == "0 B" {
-            return self.pick(
-                "Nothing unused to remove".to_owned(),
-                "削除できる不要な項目はありませんでした".to_owned(),
-            );
-        }
         let count = self.cleanup_count(deleted);
         self.pick(
             format!("Cleaned up {count}; reclaimed {reclaimed}"),
@@ -1217,6 +1242,15 @@ mod tests {
             ),
             (input(Field::WorkingDir, InputProblem::HasSpaces), vec![]),
             (input(Field::Network, InputProblem::BadName), vec![]),
+            (
+                input(
+                    Field::Volumes,
+                    InputProblem::BadVolumeName {
+                        entry: e("bad!vol:/x"),
+                    },
+                ),
+                vec!["bad!vol:/x"],
+            ),
         ]
     }
 
@@ -1297,8 +1331,8 @@ mod tests {
         }
         assert_ne!(Tr(Lang::En).cleanup_open(), Tr(Lang::Ja).cleanup_open());
         assert_ne!(
-            Tr(Lang::En).cleanup_done(0, "0 B"),
-            Tr(Lang::Ja).cleanup_done(0, "0 B")
+            Tr(Lang::En).cleanup_nothing(),
+            Tr(Lang::Ja).cleanup_nothing()
         );
     }
 }
