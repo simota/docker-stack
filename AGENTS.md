@@ -8,7 +8,8 @@ Rules for agents working in this repository. For usage and behaviour see [README
 - Talking to Docker stays inside `crates/engine`. bollard is a dependency of `engine` only, and bollard types never leave `engine` (see the top of `crates/engine/src/lib.rs`). Conversions from bollard models live in `crates/engine/src/ops.rs`
 - The UI can run only the fixed set of functions in `app/src/commands.rs`. Do not add a path that passes arbitrary Docker API calls through (the socket is root-equivalent)
 - The backend owns state in `app/src/state.rs`; the UI (`app/src/ui/`) draws snapshots of it. Types handed to the UI live in `app/src/dto.rs`
-- Every string shown on screen goes into `app/src/ui/i18n.rs` in both English and Japanese
+- Every string shown on screen goes into `app/src/ui/i18n.rs` in both English and Japanese. The backend hands the UI values, not sentences: an error the app raises itself is a `Refusal` (or `InputProblem`) in `app/src/dto.rs`, worded by `Tr::error`; only text from the engine, the daemon or `docker compose` travels as a string (`Reason::Text`)
+- Whether an item is busy is an `OpKey` (`app/src/dto.rs`); the UI asks with the same variant the operation took in `app/src/commands.rs`, never a formatted string
 - Docker's own configuration (under `~/.docker`) is read, never written
 - Change only what the task needs. Unrelated fixes go in a separate commit
 

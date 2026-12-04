@@ -442,10 +442,7 @@ pub fn snapshot_api_version(snap: &Snapshot) -> Option<&str> {
 
 pub fn cleanup_preview(snap: &Snapshot, form: &CleanupForm, t: Tr) -> CleanupPreview {
     let connected = matches!(snap.conn, ConnState::Connected { .. });
-    let prune_pending = snap
-        .pending
-        .iter()
-        .any(|k| k == crate::commands::PRUNE_PENDING_KEY);
+    let prune_pending = snap.pending.contains(&crate::dto::OpKey::Prune);
 
     let stopped = snap
         .containers
@@ -634,7 +631,7 @@ pub fn describe_conn(conn: &ConnState, target: &Target, daemon: &DaemonStatus, t
             ..base(
                 Tone::Warn,
                 t.conn_lost().into(),
-                t.retrying_in(&error.message, *retry_in),
+                t.retrying_in(&t.error(error), *retry_in),
             )
         },
         ConnState::Unreachable { error, retry_in } => ConnView {
@@ -643,7 +640,7 @@ pub fn describe_conn(conn: &ConnState, target: &Target, daemon: &DaemonStatus, t
             ..base(
                 Tone::Error,
                 t.unreachable().into(),
-                t.retrying_in(&error.message, *retry_in),
+                t.retrying_in(&t.error(error), *retry_in),
             )
         },
         ConnState::PermissionDenied { .. } => ConnView {
@@ -915,7 +912,7 @@ pub fn notice_text(notice: &Notice, t: Tr) -> String {
             reclaimed,
         } => t.pruned(*kind, *deleted, &format_bytes(*reclaimed as f64)),
         Notice::ComposeDone { command, project } => t.compose_finished(command, project),
-        Notice::Error(text) => text.clone(),
+        Notice::Error(e) => t.error(e),
     }
 }
 
@@ -1491,10 +1488,7 @@ mod tests {
             starting: None,
             ready_timeout_secs: 60,
         };
-        let err = |kind| crate::dto::UiError {
-            kind,
-            message: "boom".into(),
-        };
+        let err = |kind| crate::dto::UiError::text(kind, "boom");
         let down = ConnState::Unreachable {
             error: err(UiErrorKind::SocketMissing),
             retry_in: 4,

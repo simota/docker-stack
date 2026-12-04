@@ -12,7 +12,7 @@ use engine::{Engine, ExecControl, ExecInput, ExecSpec, TtySize};
 use futures::{Stream, StreamExt};
 use tokio::task::JoinHandle;
 
-use crate::dto::{ExecOutput, LogBatch, LogChunk, LogStream, StatsEvent, UiError};
+use crate::dto::{ExecOutput, LogBatch, LogChunk, LogEnd, LogStream, StatsEvent, UiError};
 
 const LOG_FLUSH_EVERY: Duration = Duration::from_millis(50);
 const LOG_BATCH_MAX_BYTES: usize = 128 * 1024;
@@ -170,11 +170,11 @@ where
                 Some(Ok(c)) => batch.push(c.stream, c.text),
                 Some(Err(e)) => {
                     tracing::warn!(error = %e, "log stream ended with error");
-                    let _ = send(batch.take(Some(e.to_string())));
+                    let _ = send(batch.take(Some(LogEnd::Failed(UiError::from(e)))));
                     return;
                 }
                 None => {
-                    let _ = send(batch.take(Some("Log stream ended (container stopped).".into())));
+                    let _ = send(batch.take(Some(LogEnd::Stopped)));
                     return;
                 }
             },
@@ -380,10 +380,7 @@ impl Streams {
             .expect("streams lock")
             .get(&id)
             .and_then(|s| s.exec_input.clone())
-            .ok_or_else(|| UiError {
-                kind: crate::dto::UiErrorKind::NotFound,
-                message: "The exec session has ended.".into(),
-            })?;
+            .ok_or_else(|| UiError::refused(crate::dto::Refusal::ExecEnded))?;
         ctrl.send(input).map_err(UiError::from)
     }
 
@@ -466,7 +463,7 @@ impl Batch {
         }
     }
 
-    fn take(&mut self, ended: Option<String>) -> LogBatch {
+    fn take(&mut self, ended: Option<LogEnd>) -> LogBatch {
         self.bytes = 0;
         LogBatch {
             chunks: std::mem::take(&mut self.chunks),
@@ -582,9 +579,12 @@ mod tests {
                     chunk("a\n"),
                     Err(engine::EngineError::Transport("reset".into())),
                 ],
-                "Connection error: reset",
+                LogEnd::Failed(UiError::text(
+                    crate::dto::UiErrorKind::Transport,
+                    "Connection error: reset",
+                )),
             ),
-            (vec![chunk("a\n")], "Log stream ended (container stopped)."),
+            (vec![chunk("a\n")], LogEnd::Stopped),
         ];
         for (items, reason) in cases {
             let mut sent = Vec::new();
@@ -598,8 +598,8 @@ mod tests {
                 },
             )
             .await;
-            assert_eq!(sent.len(), 1, "{reason}");
-            assert_eq!(sent[0].ended.as_deref(), Some(reason));
+            assert_eq!(sent.len(), 1, "{reason:?}");
+            assert_eq!(sent[0].ended, Some(reason));
             assert_eq!(sent[0].chunks.len(), 1);
             assert_eq!(sent[0].chunks[0].text, "a\n");
         }

@@ -13,11 +13,165 @@ pub enum UiErrorKind {
     Local,
 }
 
-/// An error as the UI sees it: `kind` drives behaviour, `message` is for people.
+/// An error as the UI sees it: `kind` drives behaviour, `reason` is worded for people
+/// by the UI (`Tr::error`), in its language.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiError {
     pub kind: UiErrorKind,
-    pub message: String,
+    pub reason: Reason,
+}
+
+impl UiError {
+    /// A request the app refused (or could not carry out) itself.
+    pub fn refused(refusal: Refusal) -> Self {
+        let kind = match refusal {
+            Refusal::NotConnected => UiErrorKind::Transport,
+            Refusal::Busy(_) | Refusal::AlreadyPulling(_) | Refusal::AlreadyStartingDaemon(_) => {
+                UiErrorKind::Conflict
+            }
+            Refusal::NoComposeRun(_) | Refusal::ExecEnded => UiErrorKind::NotFound,
+            _ => UiErrorKind::Local,
+        };
+        UiError {
+            kind,
+            reason: Reason::App(refusal),
+        }
+    }
+
+    /// A field of a form is wrong.
+    pub fn input(field: Field, problem: InputProblem) -> Self {
+        UiError::refused(Refusal::Input { field, problem })
+    }
+
+    /// Text from outside the app (`docker compose`, say), shown as it comes.
+    pub fn text(kind: UiErrorKind, text: impl Into<String>) -> Self {
+        UiError {
+            kind,
+            reason: Reason::Text(text.into()),
+        }
+    }
+}
+
+/// What went wrong, for the UI to word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reason {
+    /// Text from the engine, the daemon or `docker compose`: shown as it comes, inside
+    /// a sentence the UI words.
+    Text(String),
+    /// Something the app refused or could not do itself.
+    App(Refusal),
+}
+
+/// A request the app refused, or could not carry out, before or without the daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    NotConnected,
+    /// Another operation holds this key.
+    Busy(OpKey),
+    AlreadyPulling(String),
+    /// The daemon behind this label is already being started.
+    AlreadyStartingDaemon(String),
+    /// The app does not know how to start the daemon behind this host.
+    CannotStartDaemon {
+        host: String,
+    },
+    /// No compose command is running for this project.
+    NoComposeRun(String),
+    /// No container belongs to this compose project.
+    UnknownComposeProject(String),
+    ExecEnded,
+    UnknownContext(String),
+    /// The context's host uses a transport the app cannot reach (ssh, say).
+    UnsupportedContext {
+        name: String,
+        host: String,
+    },
+    /// The Docker contexts could not be read (the reason as it comes).
+    ContextsUnavailable(String),
+    /// The settings file could not be written (the reason as it comes).
+    SettingsNotSaved(String),
+    /// A new volume or network name breaks the naming rules.
+    BadName,
+    NothingToCleanUp,
+    BadImageReference,
+    NoImageToRun,
+    /// A field of the Run form or the Exec tab is wrong.
+    Input {
+        field: Field,
+        problem: InputProblem,
+    },
+}
+
+/// A field of the Run form or the Exec tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Name,
+    Command,
+    Ports,
+    Volumes,
+    Network,
+    Environment,
+    User,
+    WorkingDir,
+}
+
+/// What is wrong with a field. `entry` is the entry of a list field that is wrong, as
+/// typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputProblem {
+    /// Not a valid name (letters, digits, `_`, `.`, `-`; a letter or digit first).
+    BadName,
+    HasSpaces,
+    /// A quote (`'` or `"`) is not closed.
+    UnclosedQuote(char),
+    BadProtocol {
+        entry: String,
+    },
+    /// `[ip]:host:container` was expected.
+    ExpectedBracketedIp {
+        entry: String,
+    },
+    /// An IPv6 address without brackets.
+    Ipv6NeedsBrackets {
+        entry: String,
+    },
+    NotAnIp {
+        entry: String,
+        ip: String,
+    },
+    /// `ip:host:container` was expected.
+    ExpectedIpHostContainer {
+        entry: String,
+    },
+    NotAPort {
+        entry: String,
+        value: String,
+    },
+    /// An environment line without `=VALUE`.
+    NoValue {
+        line: String,
+    },
+    /// An environment line without a name before `=`.
+    NoKey {
+        line: String,
+    },
+    /// A host path, which the app may not mount.
+    HostPath {
+        entry: String,
+    },
+    /// `volume:/path/in/container[:ro]` was expected.
+    ExpectedVolumeTarget {
+        entry: String,
+    },
+    /// A mount mode other than `ro` or `rw`.
+    BadMountMode {
+        entry: String,
+        mode: String,
+    },
+    /// The path in the container does not start with `/`.
+    RelativeTarget {
+        entry: String,
+    },
 }
 
 impl From<&engine::EngineError> for UiError {
@@ -34,10 +188,7 @@ impl From<&engine::EngineError> for UiError {
             E::Local(_) => UiErrorKind::Local,
             E::NotRestored { error, .. } => UiError::from(&**error).kind,
         };
-        UiError {
-            kind,
-            message: e.to_string(),
-        }
+        UiError::text(kind, e.to_string())
     }
 }
 
@@ -268,7 +419,8 @@ impl From<&engine::NetworkSummary> for Network {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pull {
     pub reference: String,
-    pub status: String,
+    /// The daemon's last progress line; `None` until it sends one.
+    pub status: Option<String>,
     /// 0..1 when layer sizes are known.
     pub fraction: Option<f32>,
 }
@@ -277,7 +429,13 @@ pub struct Pull {
 pub enum RunResult {
     Running,
     Ok,
-    Failed { message: String },
+    /// `docker compose` failed (its message, as it comes).
+    Failed(String),
+    Cancelled,
+    /// A reconnect aborted it.
+    Interrupted,
+    /// Its output ended without an exit status.
+    EndedUnexpectedly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,8 +504,8 @@ pub struct Snapshot {
     pub images: Vec<Image>,
     pub volumes: Vec<Volume>,
     pub networks: Vec<Network>,
-    /// Ids (or `compose:<project>`, `prune`) with an operation in flight.
-    pub pending: Vec<String>,
+    /// The items with an operation in flight (see [`OpKey`]).
+    pub pending: Vec<OpKey>,
     pub pulls: Vec<Pull>,
     pub compose_runs: Vec<ComposeRun>,
     pub compose_available: Option<bool>,
@@ -366,7 +524,7 @@ pub struct StatePatch {
     pub images: Option<Vec<Image>>,
     pub volumes: Option<Vec<Volume>>,
     pub networks: Option<Vec<Network>>,
-    pub pending: Option<Vec<String>>,
+    pub pending: Option<Vec<OpKey>>,
     pub pulls: Option<Vec<Pull>>,
     pub compose_runs: Option<Vec<ComposeRun>>,
     pub compose_available: Option<bool>,
@@ -378,6 +536,33 @@ pub struct StatePatch {
 pub enum NoticeKind {
     Success,
     Error,
+}
+
+/// What a running operation holds: while it runs, a second operation with the same key
+/// is refused, and the UI shows the item as busy. The backend picks the key for each
+/// operation (`crate::commands`); the UI asks with the same variant, never a string.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OpKey {
+    /// A container (by id): its actions, Update and Remove.
+    Container(String),
+    /// Connecting a container (by id) to networks or disconnecting it.
+    ContainerNetworks(String),
+    /// Running a container named this (or from this image when it has no name).
+    Run(String),
+    /// An image (by id).
+    Image(String),
+    /// A volume (by name).
+    Volume(String),
+    /// Creating a volume with this name.
+    NewVolume(String),
+    /// A network (by id).
+    Network(String),
+    /// Creating a network with this name.
+    NewNetwork(String),
+    /// A `docker compose` command for this project.
+    Compose(String),
+    /// Prune and Clean up: one at a time across every resource kind.
+    Prune,
 }
 
 /// An operation the backend runs for the UI, as a [`Notice`] names it.
@@ -428,8 +613,8 @@ pub enum Notice {
         command: String,
         project: String,
     },
-    /// An error whose message is shown as it is (the engine's, or a refused request's).
-    Error(String),
+    /// An error with no operation to name (worded like any [`UiError`]).
+    Error(UiError),
 }
 
 impl Notice {
@@ -865,7 +1050,15 @@ pub struct LogChunk {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogBatch {
     pub chunks: Vec<LogChunk>,
-    pub ended: Option<String>,
+    pub ended: Option<LogEnd>,
+}
+
+/// Why a log stream ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogEnd {
+    /// The output ended: the container stopped.
+    Stopped,
+    Failed(UiError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -925,6 +1118,28 @@ mod tests {
             UpdateOutcome::from(updated(Some("web-replaced-0123"))),
             UpdateOutcome::UpdatedKeptOld("web-replaced-0123".into())
         );
+    }
+
+    /// The kind decides behaviour (a refused second click is a conflict, say).
+    #[test]
+    fn refusals_map_to_kinds() {
+        let kind = |r| UiError::refused(r).kind;
+        assert_eq!(kind(Refusal::NotConnected), UiErrorKind::Transport);
+        assert_eq!(kind(Refusal::Busy(OpKey::Prune)), UiErrorKind::Conflict);
+        assert_eq!(
+            kind(Refusal::AlreadyPulling("a".into())),
+            UiErrorKind::Conflict
+        );
+        assert_eq!(
+            kind(Refusal::AlreadyStartingDaemon("d".into())),
+            UiErrorKind::Conflict
+        );
+        assert_eq!(kind(Refusal::ExecEnded), UiErrorKind::NotFound);
+        assert_eq!(
+            kind(Refusal::NoComposeRun("p".into())),
+            UiErrorKind::NotFound
+        );
+        assert_eq!(kind(Refusal::NoImageToRun), UiErrorKind::Local);
     }
 
     #[test]
