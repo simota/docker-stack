@@ -94,7 +94,10 @@ pub enum Refusal {
     /// A new volume or network name breaks the naming rules.
     BadName,
     NothingToCleanUp,
+    /// The image to pull is empty or has spaces (`run_spec::image_reference`).
     BadImageReference,
+    /// The Run form has no usable image (the same rule as [`Refusal::BadImageReference`];
+    /// worded for the form, where the image comes from the row, not typed).
     NoImageToRun,
     /// A field of the Run form or the Exec tab is wrong.
     Input {
@@ -120,8 +123,12 @@ pub enum Field {
 /// typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputProblem {
-    /// Not a valid name (letters, digits, `_`, `.`, `-`; a letter or digit first).
+    /// Not a valid name (the rule is `run_spec::valid_name`).
     BadName,
+    /// A volume name in a list entry that is not a valid name.
+    BadVolumeName {
+        entry: String,
+    },
     HasSpaces,
     /// A quote (`'` or `"`) is not closed.
     UnclosedQuote(char),
@@ -898,6 +905,28 @@ pub enum SkippedSetting {
     Env(String),
     /// Any other setting, as its `docker run` flag.
     Option(String),
+}
+
+impl From<RestartChoice> for engine::RestartPolicy {
+    fn from(c: RestartChoice) -> Self {
+        match c {
+            RestartChoice::No => Self::No,
+            RestartChoice::Always => Self::Always,
+            RestartChoice::UnlessStopped => Self::UnlessStopped,
+            RestartChoice::OnFailure => Self::OnFailure,
+        }
+    }
+}
+
+impl From<engine::RestartPolicy> for RestartChoice {
+    fn from(p: engine::RestartPolicy) -> Self {
+        match p {
+            engine::RestartPolicy::No => Self::No,
+            engine::RestartPolicy::Always => Self::Always,
+            engine::RestartPolicy::UnlessStopped => Self::UnlessStopped,
+            engine::RestartPolicy::OnFailure => Self::OnFailure,
+        }
+    }
 }
 
 impl From<engine::SkippedSetting> for SkippedSetting {

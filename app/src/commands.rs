@@ -363,22 +363,8 @@ pub fn remove_network(app: &Backend, id: String) -> R<()> {
     )
 }
 
-/// `name` trimmed, if it is a valid volume or network name.
-pub(crate) fn valid_name(name: &str) -> Option<String> {
-    let name = name.trim();
-    let ok = !name.is_empty()
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
-    ok.then(|| name.to_owned())
-}
-
 pub fn create_volume(app: &Backend, name: &str) -> R<()> {
-    let name = valid_name(name).ok_or_else(|| refused(Refusal::BadName))?;
+    let name = run_spec::valid_name(name).ok_or_else(|| refused(Refusal::BadName))?;
     let engine = app.state().engine()?;
     let (key, what) = (
         OpKey::NewVolume(name.clone()),
@@ -389,7 +375,7 @@ pub fn create_volume(app: &Backend, name: &str) -> R<()> {
 }
 
 pub fn create_network(app: &Backend, name: &str) -> R<()> {
-    let name = valid_name(name).ok_or_else(|| refused(Refusal::BadName))?;
+    let name = run_spec::valid_name(name).ok_or_else(|| refused(Refusal::BadName))?;
     let engine = app.state().engine()?;
     let (key, what) = (
         OpKey::NewNetwork(name.clone()),
@@ -453,10 +439,8 @@ pub fn cleanup(app: &Backend, scope: CleanupScope) -> R<()> {
 }
 
 pub fn pull(app: &Backend, reference: &str) -> R<()> {
-    let reference = reference.trim().to_owned();
-    if reference.is_empty() || reference.chars().any(char::is_whitespace) {
-        return Err(refused(Refusal::BadImageReference));
-    }
+    let reference =
+        run_spec::image_reference(reference).ok_or(refused(Refusal::BadImageReference))?;
     state::pull(app, app.state().engine()?, reference)
 }
 
@@ -573,7 +557,7 @@ mod tests {
 
     use super::{
         Refusal, UiError, UpdateOutcome, copy_name, each, env_key, resolve_target_for_context,
-        update_outcome, valid_name,
+        update_outcome,
     };
     use crate::config::{Config, ConfigStore};
 
@@ -593,15 +577,7 @@ mod tests {
             "web-copy-3"
         );
         assert_eq!(copy_name("", &taken(&["web"])), "");
-        assert!(valid_name(&copy_name("shop-web-1", &[])).is_some());
-    }
-
-    #[test]
-    fn resource_names_are_validated() {
-        assert_eq!(valid_name(" data_1 ").as_deref(), Some("data_1"));
-        for bad in ["", "-x", "a b", "a/b"] {
-            assert_eq!(valid_name(bad), None, "{bad:?}");
-        }
+        assert!(crate::run_spec::valid_name(&copy_name("shop-web-1", &[])).is_some());
     }
 
     #[test]

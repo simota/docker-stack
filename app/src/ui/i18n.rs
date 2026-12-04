@@ -408,6 +408,7 @@ impl Tr {
         use InputProblem as P;
         match p {
             P::BadName => self.name_rules(),
+            P::BadVolumeName { entry } => format!("{entry}: {}", self.name_rules()),
             P::HasSpaces => self.pick("no spaces allowed.".into(), "空白は使えません。".into()),
             P::UnclosedQuote(q) => self.pick(
                 format!("a {q} quote is not closed."),
@@ -1241,6 +1242,15 @@ mod tests {
             ),
             (input(Field::WorkingDir, InputProblem::HasSpaces), vec![]),
             (input(Field::Network, InputProblem::BadName), vec![]),
+            (
+                input(
+                    Field::Volumes,
+                    InputProblem::BadVolumeName {
+                        entry: e("bad!vol:/x"),
+                    },
+                ),
+                vec!["bad!vol:/x"],
+            ),
         ]
     }
 

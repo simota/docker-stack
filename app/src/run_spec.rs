@@ -4,19 +4,37 @@
 
 use std::net::IpAddr;
 
-use engine::{ExecSpec, PublishedPort, RestartPolicy, RunSpec, VolumeMount};
+use engine::{ExecSpec, PublishedPort, RunSpec, VolumeMount};
 
-use crate::commands::valid_name;
-use crate::dto::{ExecShell, Field, InputProblem, Refusal, RestartChoice, RunForm, UiError};
+use crate::dto::{ExecShell, Field, InputProblem, Refusal, RunForm, UiError};
 
 type R<T> = Result<T, UiError>;
 
+/// `name` trimmed, if it is a valid container, volume or network name: letters,
+/// digits, `_`, `.` and `-`, starting with a letter or digit.
+pub fn valid_name(name: &str) -> Option<String> {
+    let name = name.trim();
+    let ok = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
+    ok.then(|| name.to_owned())
+}
+
+/// `reference` trimmed, if it can name an image: not empty and without spaces. The
+/// daemon judges the rest.
+pub fn image_reference(reference: &str) -> Option<String> {
+    let reference = reference.trim();
+    (!reference.is_empty() && !reference.chars().any(char::is_whitespace))
+        .then(|| reference.to_owned())
+}
+
 /// The whole form, or the first field that is wrong.
 pub fn parse(form: &RunForm) -> R<RunSpec> {
-    let image = form.image.trim();
-    if image.is_empty() || image.chars().any(char::is_whitespace) {
-        return Err(UiError::refused(Refusal::NoImageToRun));
-    }
+    let image = image_reference(&form.image).ok_or(UiError::refused(Refusal::NoImageToRun))?;
     let name_in = |field: Field, s: &str| {
         optional(s)
             .map(|n| valid_name(n).ok_or_else(|| UiError::input(field, InputProblem::BadName)))
@@ -25,23 +43,18 @@ pub fn parse(form: &RunForm) -> R<RunSpec> {
     let name = name_in(Field::Name, &form.name)?;
     let network = name_in(Field::Network, &form.network)?;
     Ok(RunSpec {
-        image: image.to_owned(),
+        image,
         name,
         cmd: parse_command(&form.command).map_err(command_error)?,
         env: parse_env(&form.env)?,
         ports: parse_ports(&form.ports)?,
         volumes: parse_volumes(&form.volumes)?,
         network,
-        restart: match form.restart {
-            RestartChoice::No => RestartPolicy::No,
-            RestartChoice::Always => RestartPolicy::Always,
-            RestartChoice::UnlessStopped => RestartPolicy::UnlessStopped,
-            RestartChoice::OnFailure => RestartPolicy::OnFailure,
-        },
+        restart: form.restart.into(),
     })
 }
 
-/// A login shell: bash if the image has it, else sh.
+/// The default command: bash if the image has it, else sh.
 const DEFAULT_SHELL: &str = "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi";
 
 /// The Exec tab's fields, or the first one that is wrong.
@@ -229,7 +242,11 @@ pub fn parse_volumes(s: &str) -> R<Vec<VolumeMount>> {
             if parts.next().is_some() {
                 return Err(expected());
             }
-            let volume = valid_name(volume).ok_or_else(|| volumes_error(InputProblem::BadName))?;
+            let volume = valid_name(volume).ok_or_else(|| {
+                volumes_error(InputProblem::BadVolumeName {
+                    entry: entry.to_owned(),
+                })
+            })?;
             if !target.starts_with('/') {
                 return Err(volumes_error(InputProblem::RelativeTarget {
                     entry: entry.to_owned(),
@@ -340,12 +357,7 @@ pub fn form_from_spec(spec: &RunSpec) -> RunForm {
         env: spec.env.join("\n"),
         volumes,
         network: spec.network.clone().unwrap_or_default(),
-        restart: match spec.restart {
-            RestartPolicy::No => RestartChoice::No,
-            RestartPolicy::Always => RestartChoice::Always,
-            RestartPolicy::UnlessStopped => RestartChoice::UnlessStopped,
-            RestartPolicy::OnFailure => RestartChoice::OnFailure,
-        },
+        restart: spec.restart.into(),
     }
 }
 
@@ -393,7 +405,8 @@ pub fn quote_command(words: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dto::Reason;
+    use crate::dto::{Reason, RestartChoice};
+    use engine::RestartPolicy;
 
     /// The field and problem an error names.
     fn input(e: UiError) -> (Field, InputProblem) {
@@ -409,6 +422,25 @@ mod tests {
             host_port: host,
             container_port: container,
             protocol: proto.into(),
+        }
+    }
+
+    #[test]
+    fn resource_names_are_validated() {
+        assert_eq!(valid_name(" data_1 ").as_deref(), Some("data_1"));
+        for bad in ["", "-x", "a b", "a/b"] {
+            assert_eq!(valid_name(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_image_reference_is_trimmed_and_has_no_spaces() {
+        assert_eq!(
+            image_reference(" nginx:1.27 ").as_deref(),
+            Some("nginx:1.27")
+        );
+        for bad in ["", "  ", "nginx latest"] {
+            assert_eq!(image_reference(bad), None, "{bad:?}");
         }
     }
 
@@ -593,7 +625,12 @@ mod tests {
                 "my vol:/x",
                 InputProblem::ExpectedVolumeTarget { entry: entry("my") },
             ),
-            ("bad!vol:/x", InputProblem::BadName),
+            (
+                "bad!vol:/x",
+                InputProblem::BadVolumeName {
+                    entry: entry("bad!vol:/x"),
+                },
+            ),
         ] {
             let e = parse_volumes(bad).unwrap_err();
             assert_eq!(input(e), (Field::Volumes, problem), "{bad}");
