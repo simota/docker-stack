@@ -85,6 +85,12 @@ pub(crate) fn compose_argv(labels: &ComposeLabels, cmd: ComposeCommand) -> Vec<S
     argv
 }
 
+/// The environment `docker compose` runs with (`None` unsets a variable), so it talks
+/// to the same daemon as the app:
+/// - a TLS context by name (`DOCKER_CONTEXT`), so the CLI reads its certificates itself;
+///   never the synthetic rootless entry, which the CLI does not know;
+/// - other TLS targets by host and certificate directory;
+/// - everything else by host (`DOCKER_HOST`), a context without TLS included.
 pub(crate) fn compose_env(target: &ConnectTarget) -> Vec<(&'static str, Option<String>)> {
     if let Some(ctx) = target
         .context

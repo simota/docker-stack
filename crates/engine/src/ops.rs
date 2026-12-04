@@ -23,7 +23,12 @@ const STREAM_CAPACITY: usize = 256;
 /// Bounds one operation as a whole, however many requests it makes (see
 /// `REQUEST_TIMEOUT` in `lib.rs` for the bound on each request).
 const OP_TIMEOUT: Duration = Duration::from_secs(120);
-const STATS_SWEEP_CONCURRENCY: usize = 8;
+/// Requests sent at once when one operation asks about many items (stats of every
+/// running container, images and registry digests in a check for updates).
+const FAN_OUT_CONCURRENCY: usize = 8;
+/// Stats samples held for a slow reader: about one a second arrives, and an old one
+/// is of no use, so few are kept.
+const STATS_BUFFER: usize = 8;
 
 fn container_mem_usage(mem: &bollard::models::ContainerMemoryStats) -> u64 {
     // Match `docker stats`: subtract page cache (cgroup v2 `inactive_file`).
@@ -437,7 +442,8 @@ impl Engine {
         let (d, this) = (self.docker.clone(), self.clone());
         spawn_op(self.target.host.clone(), async move {
             let info = d.info().await.map_err(|e| this.err(e))?;
-            let is_local = this.target.host.starts_with("unix://");
+            // Only a daemon on a local socket keeps its data on this machine's disk.
+            let is_local = this.target.socket_path().is_some();
             let root_dir = info.docker_root_dir;
             let disk_total = if is_local {
                 tokio::task::spawn_blocking(move || local_fs_total_bytes(root_dir.as_deref()))
@@ -479,7 +485,7 @@ impl Engine {
                             (id, item)
                         }
                     })
-                    .buffer_unordered(STATS_SWEEP_CONCURRENCY)
+                    .buffer_unordered(FAN_OUT_CONCURRENCY)
                     .collect()
                     .await;
 
@@ -734,7 +740,7 @@ impl Engine {
                         (id, r)
                     }
                 }))
-                .buffer_unordered(STATS_SWEEP_CONCURRENCY)
+                .buffer_unordered(FAN_OUT_CONCURRENCY)
                 .collect()
                 .await;
             let mut references: Vec<String> = inspected
@@ -771,7 +777,7 @@ impl Engine {
                         (reference, (local, remote))
                     }
                 }))
-                .buffer_unordered(STATS_SWEEP_CONCURRENCY)
+                .buffer_unordered(FAN_OUT_CONCURRENCY)
                 .collect()
                 .await;
             let mut checks: Vec<UpdateCheck> = inspected
@@ -878,7 +884,7 @@ impl Engine {
             one_shot: false,
         };
         let stream = self.docker.stats(id, Some(opts));
-        pump(8, stream, move |item| {
+        pump(STATS_BUFFER, stream, move |item| {
             Some(item.map_err(|e| this.err(e)).map(|s| {
                 let cpu = s.cpu_stats.unwrap_or_default();
                 let pre = s.precpu_stats.unwrap_or_default();
@@ -1083,7 +1089,6 @@ impl Engine {
         })
     }
 
-    /// The network with the containers attached to it.
     /// Attaches `container` to `network`, as `docker network connect` does.
     pub fn connect_network(&self, network: &str, container: &str) -> EngineTask<R<()>> {
         let (d, this) = (self.docker.clone(), self.clone());
@@ -1209,29 +1214,27 @@ impl Engine {
     pub fn cleanup(&self, scope: CleanupScope) -> EngineTask<R<CleanupReport>> {
         let this = self.clone();
         spawn(async move {
-            let volume_opts = match scope.volumes {
-                Some(mode) => Some(volume_prune_options(mode, &this.api_version)?),
+            // Checked before any step runs, so a refused volume mode removes nothing.
+            // Used by the Volumes step, which runs only when `scope.volumes` is set.
+            let volume_filter = match scope.volumes {
+                Some(mode) => volume_prune_options(mode, &this.api_version)?,
                 None => None,
             };
             let host = this.target.host.clone();
             run_cleanup_steps(scope, |step| {
                 let this = this.clone();
                 let host = host.clone();
-                let volume_opts = volume_opts.clone();
+                let volume_filter = volume_filter.clone();
                 async move {
                     with_timeout(OP_TIMEOUT, &host, async move {
                         match step {
                             CleanupStep::Containers => this.prune_containers_once().await,
                             CleanupStep::Networks => this.prune_networks_once().await,
-                            CleanupStep::Images => {
-                                this.prune_images_once(
-                                    scope.images.unwrap_or(CleanupImages::Dangling),
-                                )
-                                .await
-                            }
-                            CleanupStep::Volumes => {
-                                this.prune_volumes_once(volume_opts.unwrap_or(None)).await
-                            }
+                            CleanupStep::Images => match scope.images {
+                                Some(mode) => this.prune_images_once(mode).await,
+                                None => unreachable!("the Images step runs only with a mode"),
+                            },
+                            CleanupStep::Volumes => this.prune_volumes_once(volume_filter).await,
                             CleanupStep::BuildCache => this.prune_build_once().await,
                         }
                     })

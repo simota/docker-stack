@@ -88,7 +88,14 @@ impl ExecControl {
     }
 }
 
-/// A running exec. Dropping `input` closes stdin; dropping `output` terminates the session.
+/// A running exec.
+///
+/// - `output` ends when the process ends or its stream fails; a failure is logged,
+///   not reported, so the caller sees the end either way.
+/// - Dropping every clone of `input` closes stdin.
+/// - Dropping `output` ends the session: when the process is still running, the
+///   session types Ctrl-C, Ctrl-U, `exit` and Ctrl-D into it (what ends a shell, the
+///   default command), waits up to 250 ms, then closes stdin.
 pub struct ExecSession {
     pub input: ExecControl,
     pub output: EngineStream<Vec<u8>>,

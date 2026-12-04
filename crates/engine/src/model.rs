@@ -164,10 +164,15 @@ pub struct LogChunk {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+/// One container's `docker stats` sample.
 pub struct StatsSample {
+    /// As `docker stats` shows it: 100 per busy core, so up to 100 × cores.
     pub cpu_percent: f64,
+    /// Bytes in use, page cache subtracted.
     pub mem_usage: u64,
+    /// Bytes the container may use (the host's memory when it has no limit).
     pub mem_limit: u64,
+    /// Bytes received and sent since the container started, over all its interfaces.
     pub net_rx: u64,
     pub net_tx: u64,
     pub pids: u64,
@@ -206,7 +211,8 @@ pub enum PruneKind {
     Containers,
     /// Dangling images only.
     Images,
-    /// Anonymous, unused volumes (dockerd's default prune scope).
+    /// Unused volumes as dockerd prunes them by default: anonymous ones only from API
+    /// 1.42, named ones too before it (see [`prune_removes_named_volumes`]).
     Volumes,
     Networks,
     /// Unused BuildKit cache.
@@ -401,8 +407,12 @@ pub enum SkippedSetting {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SystemCapacity {
+    /// CPUs the daemon reports (`NCPU`); 0 when it reports none.
     pub cpu_cores: u32,
+    /// Bytes of memory the daemon reports (`MemTotal`).
     pub mem_total: u64,
+    /// Bytes of the filesystem holding the daemon's data (`DockerRootDir`). `None`
+    /// for a daemon not on a local socket, or when the size cannot be read.
     pub disk_total: Option<u64>,
 }
 
@@ -414,8 +424,11 @@ pub struct ContainerCpuReading {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// One reading across the running containers, for the usage meters.
 pub struct ContainerUsageSample {
+    /// Each container's CPU counters, by id (the rate needs two readings).
     pub cpu_readings: HashMap<String, ContainerCpuReading>,
+    /// Bytes in use summed over the containers, page cache subtracted.
     pub mem_usage: u64,
 }
 

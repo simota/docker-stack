@@ -417,11 +417,11 @@ pub(crate) async fn replace(d: &impl Steps, old: &str, plan: &Plan) -> R<Replace
         d.stop(old).await?;
     }
     if let Err(e) = d.rename(old, &plan.parked).await {
-        return Err(restore(d, old, None, plan, e).await);
+        return Err(restore(d, old, false, plan, e).await);
     }
     let new = match d.create(&plan.name, &plan.body).await {
         Ok(id) => id,
-        Err(e) => return Err(restore(d, old, Some(&plan.name), plan, e).await),
+        Err(e) => return Err(restore(d, old, true, plan, e).await),
     };
     let mut steps = Ok(());
     for (network, endpoint) in &plan.networks {
@@ -437,7 +437,7 @@ pub(crate) async fn replace(d: &impl Steps, old: &str, plan: &Plan) -> R<Replace
         if let Err(rm) = d.remove(&new, true).await {
             tracing::warn!(container = %new, error = %rm, "could not remove the new container of a failed update");
         }
-        return Err(restore(d, old, Some(&plan.name), plan, e).await);
+        return Err(restore(d, old, true, plan, e).await);
     }
     let leftover = match d.remove(old, false).await {
         Ok(()) => None,
@@ -449,20 +449,18 @@ pub(crate) async fn replace(d: &impl Steps, old: &str, plan: &Plan) -> R<Replace
     Ok(Replaced { id: new, leftover })
 }
 
-/// Puts the old container back after `failed`: its name (when it was parked) and, when
-/// it ran, its process. Returns `failed`, or [`EngineError::NotRestored`] saying where
+/// Puts the old container back after `failed`: its name, when it was `parked` under
+/// `plan.parked`, and, when it ran, its process. Returns `failed`, or [`EngineError::NotRestored`] saying where
 /// the original is when it could not be put back.
 async fn restore(
     d: &impl Steps,
     old: &str,
-    renamed: Option<&str>,
+    parked: bool,
     plan: &Plan,
     failed: EngineError,
 ) -> EngineError {
     let mut kept_as = None;
-    if let Some(name) = renamed
-        && let Err(e) = d.rename(old, name).await
-    {
+    if parked && let Err(e) = d.rename(old, &plan.name).await {
         tracing::warn!(container = %old, error = %e, "could not give the old container its name back");
         kept_as = Some(plan.parked.clone());
     }
