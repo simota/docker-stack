@@ -2883,7 +2883,12 @@ impl ImagesView {
                 } else {
                     i.tags.join(", ")
                 };
-                let users = i.containers as usize;
+                // The daemon may not count an image's containers: say so, not "Unused".
+                let usage = match i.containers {
+                    Some(n) => usage_text(cx, n as usize),
+                    None => "—".to_owned(),
+                };
+                let users = i.containers.unwrap_or(0) as usize;
                 GridRow::new(
                     i.id.clone(),
                     vec![
@@ -2891,7 +2896,7 @@ impl ImagesView {
                         i.short_id.clone(),
                         model::format_bytes(i.size),
                         model::relative_time(i.created, now, t),
-                        usage_text(cx, users),
+                        usage,
                         String::new(),
                     ],
                 )
@@ -3030,7 +3035,7 @@ impl ImagesView {
             self.inspect
                 .open(InspectKind::Image, img.id.clone(), &label, cx);
         } else if action == "remove" {
-            let in_use = img.containers > 0.0;
+            let in_use = img.in_use();
             let body = if in_use {
                 t.remove_image_in_use(&label)
             } else {
@@ -3055,7 +3060,7 @@ impl ImagesView {
             .images
             .iter()
             .filter(|i| keys.contains(&i.id))
-            .map(|i| (i.id.clone(), i.containers > 0.0))
+            .map(|i| (i.id.clone(), i.in_use()))
             .collect();
         if images.is_empty() {
             return;
@@ -4383,16 +4388,16 @@ mod tests {
     fn images_remove_the_selection_forcing_used_ones() {
         let mut f = Fixture::new();
         f.set_connected(true);
-        let image = |id: &str, containers: f64| crate::dto::Image {
+        let image = |id: &str, containers: u32| crate::dto::Image {
             id: id.into(),
             short_id: id.into(),
             tags: vec![format!("{id}:latest")],
             size: 1.0,
             created: 0.0,
-            containers,
+            containers: Some(containers),
             dangling: false,
         };
-        f.snap.images = vec![image("used", 1.0), image("free", 0.0)];
+        f.snap.images = vec![image("used", 1), image("free", 0)];
         let root = f.root;
         let mut view = ImagesView::build(root, &mut f.cx());
         view.refresh(&mut f.cx());
@@ -4542,16 +4547,16 @@ mod tests {
     fn images_take_delete_and_escape_like_containers() {
         let mut f = Fixture::new();
         f.set_connected(true);
-        let image = |id: &str, containers: f64| crate::dto::Image {
+        let image = |id: &str, containers: u32| crate::dto::Image {
             id: id.into(),
             short_id: id.into(),
             tags: vec![format!("{id}:latest")],
             size: 1.0,
             created: 0.0,
-            containers,
+            containers: Some(containers),
             dangling: false,
         };
-        f.snap.images = vec![image("used", 1.0), image("free", 0.0)];
+        f.snap.images = vec![image("used", 1), image("free", 0)];
         let root = f.root;
         let mut view = ImagesView::build(root, &mut f.cx());
         view.refresh(&mut f.cx());

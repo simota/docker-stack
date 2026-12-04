@@ -1757,7 +1757,7 @@ mod screenshots {
                 tags: vec!["nginx:1.27".into()],
                 size: 192e6,
                 created: 1.7e9,
-                containers: 1.0,
+                containers: Some(1),
                 dangling: false,
             },
             Image {
@@ -1766,7 +1766,7 @@ mod screenshots {
                 tags: vec![],
                 size: 48e6,
                 created: 1.6e9,
-                containers: 0.0,
+                containers: Some(0),
                 dangling: true,
             },
         ];

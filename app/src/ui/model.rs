@@ -470,7 +470,8 @@ pub fn cleanup_preview(snap: &Snapshot, form: &CleanupForm, t: Tr) -> CleanupPre
     let dangling: Vec<_> = snap
         .images
         .iter()
-        .filter(|i| i.dangling && i.containers <= 0.0)
+        // An uncounted dangling image is counted as removable: the estimate errs high.
+        .filter(|i| i.dangling && matches!(i.containers, None | Some(0)))
         .collect();
     let dangling_text = if dangling.is_empty() {
         t.cleanup_count(0)
@@ -482,11 +483,11 @@ pub fn cleanup_preview(snap: &Snapshot, form: &CleanupForm, t: Tr) -> CleanupPre
     let tagged_known = snap
         .images
         .iter()
-        .any(|i| !i.dangling && i.containers >= 0.0);
+        .any(|i| !i.dangling && i.containers.is_some());
     let tagged: Vec<_> = snap
         .images
         .iter()
-        .filter(|i| !i.dangling && i.containers == 0.0)
+        .filter(|i| !i.dangling && i.containers == Some(0))
         .collect();
     let tagged_text = if !tagged_known && snap.images.iter().any(|i| !i.dangling) {
         "—".to_owned()
@@ -555,6 +556,8 @@ pub fn cleanup_notice(report: &CleanupReport, t: Tr) -> (NoticeKind, String) {
                 err,
             ),
         )
+    } else if report.total_deleted() == 0 && report.reclaimed <= 0.0 {
+        (NoticeKind::Success, t.cleanup_nothing().to_owned())
     } else {
         (
             NoticeKind::Success,
@@ -910,7 +913,7 @@ pub fn notice_text(notice: &Notice, t: Tr) -> String {
             kind,
             deleted,
             reclaimed,
-        } => t.pruned(*kind, *deleted, &format_bytes(*reclaimed as f64)),
+        } => t.pruned(*kind, *deleted, &format_bytes(*reclaimed)),
         Notice::ComposeDone { command, project } => t.compose_finished(command, project),
         Notice::Error(e) => t.error(e),
     }
@@ -1751,7 +1754,7 @@ mod tests {
         let pruned = Notice::Pruned {
             kind: PruneKind::Images,
             deleted: 3,
-            reclaimed: 2048,
+            reclaimed: 2048.0,
         };
         assert_eq!(
             notice_text(&pruned, Tr(Lang::Ja)),
@@ -1861,7 +1864,7 @@ mod tests {
                     tags: vec![],
                     size: 10e6,
                     created: 0.0,
-                    containers: 0.0,
+                    containers: Some(0),
                     dangling: true,
                 },
                 crate::dto::Image {
@@ -1870,7 +1873,7 @@ mod tests {
                     tags: vec!["unused:1".into()],
                     size: 25e6,
                     created: 0.0,
-                    containers: 0.0,
+                    containers: Some(0),
                     dangling: false,
                 },
             ],
@@ -1972,6 +1975,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(cleanup_notice(&ok, t).0, NoticeKind::Success);
+        assert_eq!(
+            cleanup_notice(&CleanupReport::default(), t),
+            (NoticeKind::Success, t.cleanup_nothing().to_owned())
+        );
         let partial = CleanupReport {
             containers_deleted: 1,
             reclaimed: 5e6,

@@ -1,5 +1,6 @@
 //! Types the backend hands to the UI; engine types never cross.
-//! Numbers that may exceed 32 bits (sizes, timestamps) are `f64`: exact up to 2^53.
+//! Byte counts and Unix timestamps (seconds) are `f64`: the UI only sums, compares,
+//! divides and formats them, and integers are exact up to 2^53.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiErrorKind {
@@ -347,9 +348,18 @@ pub struct Image {
     pub tags: Vec<String>,
     pub size: f64,
     pub created: f64,
-    /// Containers using the image; -1 when the daemon did not compute it.
-    pub containers: f64,
+    /// Containers using the image (running or not); `None` when the daemon did not
+    /// count them (it reports -1).
+    pub containers: Option<u32>,
     pub dangling: bool,
+}
+
+impl Image {
+    /// Whether a container is known to use the image. An uncounted image is not: its
+    /// removal is not forced.
+    pub fn in_use(&self) -> bool {
+        self.containers.is_some_and(|n| n > 0)
+    }
 }
 
 impl From<&engine::ImageSummary> for Image {
@@ -360,7 +370,7 @@ impl From<&engine::ImageSummary> for Image {
             tags: i.tags.clone(),
             size: i.size as f64,
             created: i.created as f64,
-            containers: i.containers as f64,
+            containers: u32::try_from(i.containers).ok(),
             dangling: i.is_dangling(),
         }
     }
@@ -585,7 +595,7 @@ pub enum Op {
 }
 
 /// A toast for the user, worded by the UI in its language.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Notice {
     /// `op` failed with the engine's `error`.
     Failed {
@@ -607,7 +617,8 @@ pub enum Notice {
     Pruned {
         kind: PruneKind,
         deleted: usize,
-        reclaimed: u64,
+        /// Bytes.
+        reclaimed: f64,
     },
     /// `docker compose <command>` finished for `project`.
     ComposeDone {
@@ -1244,5 +1255,22 @@ mod tests {
             report.partial_error,
             Some((CleanupStep::Images, "boom".into()))
         );
+    }
+
+    #[test]
+    fn an_image_the_daemon_did_not_count_has_no_container_count() {
+        let summary = |containers: i64| engine::ImageSummary {
+            id: "sha256:abc".into(),
+            tags: vec!["web:1".into()],
+            size: 1,
+            created: 0,
+            containers,
+        };
+        let uncounted = Image::from(&summary(-1));
+        assert_eq!(uncounted.containers, None);
+        assert!(!uncounted.in_use());
+        assert_eq!(Image::from(&summary(0)).containers, Some(0));
+        assert!(!Image::from(&summary(0)).in_use());
+        assert!(Image::from(&summary(2)).in_use());
     }
 }

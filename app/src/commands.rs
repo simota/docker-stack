@@ -424,7 +424,7 @@ pub fn prune(app: &Backend, kind: PruneKind) -> R<()> {
                 Notice::Pruned {
                     kind,
                     deleted: r.deleted,
-                    reclaimed: r.reclaimed,
+                    reclaimed: r.reclaimed as f64,
                 },
             );
         },

@@ -2474,7 +2474,7 @@ mod tests {
         refresh_with(&driver, ResourceKind::Image);
         tokio::time::sleep(Duration::from_millis(30)).await;
         let snap = driver.state().snapshot();
-        assert_eq!(snap.images[0].containers, 1.0);
+        assert_eq!(snap.images[0].containers, Some(1));
         assert!(snap.revision != revision);
         let patches = driver.0.patches.lock().unwrap();
         assert_eq!(patches.len(), 1);
@@ -2482,7 +2482,7 @@ mod tests {
             .images
             .as_ref()
             .expect("the changed list is sent");
-        assert_eq!(images[0].containers, 1.0);
+        assert_eq!(images[0].containers, Some(1));
         assert!(patches[0].containers.is_none() && patches[0].volumes.is_none());
     }
 
@@ -2509,7 +2509,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(driver.state().snapshot().images[0].containers, 0.0);
+        assert_eq!(driver.state().snapshot().images[0].containers, Some(0));
 
         backend.images.lock().unwrap()[0].containers = 1;
         ev_tx
@@ -2523,7 +2523,7 @@ mod tests {
             .unwrap();
 
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(driver.state().snapshot().images[0].containers, 1.0);
+        assert_eq!(driver.state().snapshot().images[0].containers, Some(1));
     }
 
     #[tokio::test]

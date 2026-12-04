@@ -105,6 +105,7 @@ fixed! {
     cleanup_legacy_volumes: "Unused volumes (includes named volumes on API < 1.42)", "未使用のボリューム（API 1.42 未満のため名前付きを含む）";
     cleanup_build_cache: "Unused build cache", "未使用の Build cache";
     cleanup_named_volumes_warning: "Warning: Unused named volumes (such as database volumes of stopped stacks) will be permanently deleted and cannot be recovered.", "注意: 未使用の名前付きボリューム（down 済み Stack の DB データなど）も完全に削除され、元に戻せません。";
+    cleanup_nothing: "Nothing unused to remove", "削除できる不要な項目はありませんでした";
     cleanup_estimate_hint: "Counts and sizes are estimates; shared image layers and items freed by removing stopped containers affect reclaimed space.", "件数とサイズは目安です（共有レイヤーや停止中コンテナ削除で解放される分により実際の回収量は前後します）。";
 
     context_title: "Docker context", "Docker context";
@@ -984,12 +985,6 @@ impl Tr {
     }
 
     pub fn cleanup_done(self, deleted: usize, reclaimed: &str) -> String {
-        if deleted == 0 && reclaimed == "0 B" {
-            return self.pick(
-                "Nothing unused to remove".to_owned(),
-                "削除できる不要な項目はありませんでした".to_owned(),
-            );
-        }
         let count = self.cleanup_count(deleted);
         self.pick(
             format!("Cleaned up {count}; reclaimed {reclaimed}"),
@@ -1297,8 +1292,8 @@ mod tests {
         }
         assert_ne!(Tr(Lang::En).cleanup_open(), Tr(Lang::Ja).cleanup_open());
         assert_ne!(
-            Tr(Lang::En).cleanup_done(0, "0 B"),
-            Tr(Lang::Ja).cleanup_done(0, "0 B")
+            Tr(Lang::En).cleanup_nothing(),
+            Tr(Lang::Ja).cleanup_nothing()
         );
     }
 }
