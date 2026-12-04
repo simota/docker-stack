@@ -1242,17 +1242,19 @@ impl ContainersView {
             self.table.clear_selection(cx.tree);
             self.run_pane.hide(cx);
             self.refresh(cx);
-        } else if shortcut == Shortcut::key(Key::Delete)
-            && cx.connected()
-            && let Some(Row::Container { id, .. }) = self.selected_row().cloned()
-            && let Some(c) = self.container(cx, &id).cloned()
-        {
-            ask_remove(&c, cx);
+        } else if shortcut == Shortcut::key(Key::Delete) && cx.connected() {
+            // As on the other lists: one selected container is asked about by name,
+            // several together.
+            let selected = self.selected_containers(cx);
+            match selected.as_slice() {
+                [] => {}
+                [c] => ask_remove(c, cx),
+                _ => ask_remove_many(&selected, cx),
+            }
         }
     }
 }
 
-/// Confirms, then removes `c` with its anonymous volumes (stopping it first if needed).
 /// Asks before updating `c` to the newest image of its tag, or says how a stack's
 /// container is updated instead.
 fn ask_update(c: &Container, cx: &mut Ctx) {
@@ -1294,6 +1296,7 @@ fn ask_networks(c: &Container, cx: &mut Ctx) {
     );
 }
 
+/// Confirms, then removes `c` with its anonymous volumes (stopping it first if needed).
 fn ask_remove(c: &Container, cx: &mut Ctx) {
     let t = cx.t;
     let running = model::is_running(c);
@@ -3006,7 +3009,9 @@ impl ImagesView {
     fn shortcut(&mut self, shortcut: Shortcut, cx: &mut Ctx) {
         match self.list.shortcut(shortcut, cx) {
             Some(ListKey::Clear) => {
+                // Esc closes whichever pane is beside the list, as on Containers.
                 self.inspect.hide(cx);
+                self.run_pane.hide(cx);
                 self.sync_bulk_buttons(cx);
             }
             Some(ListKey::RemoveOne) => self.act("remove", cx),
@@ -4594,6 +4599,11 @@ mod tests {
         view.shortcut(escape(), &mut f.cx());
         assert!(f.tree.is_hidden(view.inspect.root));
         assert!(view.inspect.inspecting.is_none());
+
+        view.run_pane.open("free:latest", &mut f.cx());
+        assert!(!f.tree.is_hidden(view.run_pane.root));
+        view.shortcut(escape(), &mut f.cx());
+        assert!(f.tree.is_hidden(view.run_pane.root));
         assert!(view.list.table.selected_keys(&f.tree).is_empty());
     }
 
@@ -4645,6 +4655,36 @@ mod tests {
         assert_eq!(button_label(&f, view.stop_selected), "Stop selected (1)");
         assert!(f.tree.is_enabled(view.start_selected));
         assert!(f.tree.is_enabled(view.stop_selected));
+    }
+
+    /// Delete asks about the one selected container, or about all selected ones.
+    #[test]
+    fn containers_take_delete_for_the_whole_selection() {
+        let mut f = Fixture::new();
+        f.set_connected(true);
+        let mut other = running(ContainerState::Exited);
+        other.id = "c2".into();
+        other.name = "db".into();
+        f.snap.containers = vec![running(ContainerState::Running), other];
+        let root = f.root;
+        let mut view = ContainersView::build(root, BTreeSet::new(), &mut f.cx());
+        view.refresh(&mut f.cx());
+
+        select(&mut f, &mut view.table, &[0]);
+        let first = view.rows[0].key();
+        view.shortcut(delete(), &mut f.cx());
+        assert!(
+            matches!(confirmed(&f), Act::Container(id, ContainerAction::Remove { .. }) if id == first)
+        );
+        f.alerts.clear();
+
+        select(&mut f, &mut view.table, &[0, 1]);
+        view.shortcut(delete(), &mut f.cx());
+        let Act::RemoveContainers(mut removed) = confirmed(&f) else {
+            panic!("not a removal of the selection");
+        };
+        removed.sort();
+        assert_eq!(removed, [("c1".to_owned(), true), ("c2".to_owned(), false)]);
     }
 
     /// Duplicate opens the Run form on the containers page, filled in, in place of the
