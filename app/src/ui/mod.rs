@@ -156,7 +156,7 @@ pub enum Act {
 }
 
 /// The command deck across the top: navigation, usage meters and the connection.
-struct Sidebar {
+struct Deck {
     /// The emblem's six cells, lit by the containers' states.
     emblem: [WidgetId; 6],
     /// The navigation buttons; the current page's is shown selected.
@@ -600,7 +600,7 @@ pub struct DockerScreen {
     page: Page,
     view: PageView,
     page_root: WidgetId,
-    sidebar: Sidebar,
+    deck: Deck,
     banner: Banner,
     alerts: HashMap<WidgetId, Vec<Option<Act>>>,
     /// The popover open over the deck (disk usage, contexts), with what its buttons do.
@@ -825,7 +825,7 @@ impl DockerScreen {
             page: Page::Containers,
             view: PageView::None,
             page_root,
-            sidebar: Sidebar {
+            deck: Deck {
                 emblem,
                 nav,
                 meters,
@@ -946,7 +946,7 @@ impl DockerScreen {
             let label = self.page_title(*page).to_owned();
             let count = counts[i].map(|n| n.to_string()).unwrap_or_default();
             let current = *page == self.page;
-            self.tree.update::<Button, _>(self.sidebar.nav[i], |b, cx| {
+            self.tree.update::<Button, _>(self.deck.nav[i], |b, cx| {
                 if b.label() != label {
                     b.set_label(cx, label);
                 }
@@ -960,7 +960,7 @@ impl DockerScreen {
         }
         let theme = self.tree.theme().clone();
         for (&cell, slot) in self
-            .sidebar
+            .deck
             .emblem
             .iter()
             .zip(model::emblem_slots(&snap.containers))
@@ -974,7 +974,7 @@ impl DockerScreen {
                 .update::<Container, _>(cell, |c, cx| c.set_background(cx, Some(color.into())));
         }
         let meters = model::meters(&snap.usage, t);
-        for (m, ids) in meters.iter().zip(&self.sidebar.meters) {
+        for (m, ids) in meters.iter().zip(&self.deck.meters) {
             for (id, text) in [
                 (ids.name, m.label.to_owned()),
                 (ids.percent, m.percent.clone()),
@@ -999,8 +999,8 @@ impl DockerScreen {
             t.cleanup_open()
         };
         for (id, label) in [
-            (self.sidebar.disk, t.disk_short()),
-            (self.sidebar.cleanup, cleanup_label),
+            (self.deck.disk, t.disk_short()),
+            (self.deck.cleanup, cleanup_label),
             (self.banner.rootless, t.switch_rootless()),
         ] {
             self.tree.update::<Button, _>(id, |b, cx| {
@@ -1010,9 +1010,8 @@ impl DockerScreen {
             });
         }
         let can_open_cleanup = matches!(snap.conn, ConnState::Connected { .. }) && !prune_pending;
-        if self.tree.is_enabled(self.sidebar.cleanup) != can_open_cleanup {
-            self.tree
-                .set_enabled(self.sidebar.cleanup, can_open_cleanup);
+        if self.tree.is_enabled(self.deck.cleanup) != can_open_cleanup {
+            self.tree.set_enabled(self.deck.cleanup, can_open_cleanup);
         }
         let snap = &self.snap;
         let view = model::describe_conn(&snap.conn, &snap.target, &snap.daemon, t);
@@ -1023,8 +1022,8 @@ impl DockerScreen {
         };
         let host = snap.target.host.clone();
         for (id, text) in [
-            (self.sidebar.conn_title, conn_title),
-            (self.sidebar.conn_host, host),
+            (self.deck.conn_title, conn_title),
+            (self.deck.conn_host, host),
         ] {
             self.tree.update::<Label, _>(id, |l, cx| {
                 if l.text() != text {
@@ -1033,7 +1032,7 @@ impl DockerScreen {
             });
         }
         self.tree
-            .update::<Container, _>(self.sidebar.conn_dot, |c, cx| {
+            .update::<Container, _>(self.deck.conn_dot, |c, cx| {
                 c.set_background(cx, Some(dot.into()))
             });
         self.refresh_banner(view);
@@ -1178,7 +1177,7 @@ impl DockerScreen {
     fn open_context_chooser(&mut self, text: &mut TextStore) {
         let t = self.t();
         self.context_wanted = false;
-        let root = self.open_popover(self.sidebar.context, text);
+        let root = self.open_popover(self.deck.context, text);
         let body = self.tree.insert(
             Some(root),
             Container::column()
@@ -1243,7 +1242,7 @@ impl DockerScreen {
             return;
         };
         let total = b.images + b.containers + b.volumes + b.build_cache;
-        let root = self.open_popover(self.sidebar.disk, text);
+        let root = self.open_popover(self.deck.disk, text);
         let body = self.tree.insert(
             Some(root),
             Container::column()
@@ -1566,19 +1565,19 @@ impl Screen for DockerScreen {
                 self.run_act(act, text);
                 return;
             }
-            if let Some(i) = self.sidebar.nav.iter().position(|&n| n == src) {
+            if let Some(i) = self.deck.nav.iter().position(|&n| n == src) {
                 self.show_page(PAGES[i], text);
                 return;
             }
-            if src == self.sidebar.disk {
+            if src == self.deck.disk {
                 self.open_disk_deck(text);
                 return;
             }
-            if src == self.sidebar.cleanup {
+            if src == self.deck.cleanup {
                 self.open_cleanup_sheet(None, text);
                 return;
             }
-            if src == self.sidebar.context {
+            if src == self.deck.context {
                 self.request_contexts(true);
                 return;
             }
@@ -2094,7 +2093,7 @@ mod accessibility {
         screen.show_page(Page::Containers, &mut text);
 
         // Click the deck's Clean up… button and settle the sheet's slide animation.
-        let open_id = screen.sidebar.cleanup;
+        let open_id = screen.deck.cleanup;
         click_on(&mut screen, &mut text, vp, open_id);
         for now in [0.0, 1.0] {
             screen
@@ -2123,7 +2122,7 @@ mod accessibility {
             sheet.warning,
             sheet.cancel,
             sheet.submit,
-            screen.sidebar.cleanup,
+            screen.deck.cleanup,
         ] {
             let b = screen.tree.window_rect(id).expect("laid out");
             assert!(

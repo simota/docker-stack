@@ -36,14 +36,20 @@ use crate::run_spec;
 /// Height of the compose output under the containers list.
 const COMPOSE_HEIGHT: f32 = 190.0;
 use tokens::{GROUP_BUTTON, ICON_BUTTON, LIST_ROW};
-/// Room for a running container's seven icon buttons (the table puts 4 px between
-/// buttons and 8 px at each side of a cell).
-const ACTIONS_WIDTH: f32 = 7.0 * ICON_BUTTON + 6.0 * tokens::SPACE_1 + 2.0 * tokens::SPACE_3;
+/// The width of `n` icon buttons in a cell (the table puts 4 px between buttons and
+/// 8 px at each side of a cell).
+const fn buttons_width(n: usize) -> f32 {
+    let n = if n == 0 { 1.0 } else { n as f32 };
+    n * ICON_BUTTON + (n - 1.0) * tokens::SPACE_1 + 2.0 * tokens::SPACE_3
+}
+
+/// Room for a running container's seven icon buttons; they are wider than the
+/// column's title, so it needs no more.
+const ACTIONS_WIDTH: f32 = buttons_width(7);
 
 /// The width of a list's last column for `n` icon buttons, with room for its title.
 fn actions_width(n: usize) -> f32 {
-    let n = n.max(1) as f32;
-    n * ICON_BUTTON + (n - 1.0) * tokens::SPACE_1 + 2.0 * tokens::SPACE_3 + tokens::SPACE_3
+    buttons_width(n) + tokens::SPACE_3
 }
 
 /// The theme and language choices in Settings, in the order of their segments.
@@ -461,8 +467,8 @@ impl Note {
     }
 }
 
-/// A list beside a pane: returns the column the list goes in. The pane is added
-/// to the returned row's parent with [`side_pane`].
+/// A list beside a pane: returns the row that holds both (`body`) and the column the
+/// list goes in. The pane is added to `body` with [`side_pane`].
 fn split(tree: &mut UiTree, root: WidgetId) -> (WidgetId, WidgetId) {
     let body = tree.insert(Some(root), widgets::fill_row(0.0));
     let list = tree.insert(Some(body), widgets::fill_column(tokens::SPACE_3, 0.0));
@@ -845,7 +851,7 @@ impl ContainersView {
         let n = self.selected_containers(cx).len();
         self.bulk.sync(cx, &self.table, n);
         self.sync_lifecycle_buttons(cx);
-        self.refresh_actions(cx);
+        self.refresh_compose_note(cx);
         self.refresh_compose(cx);
         let selected = match self.selected_row() {
             Some(Row::Container { id, .. }) => self.container(cx, id).cloned(),
@@ -982,7 +988,8 @@ impl ContainersView {
         cx.attempt(r);
     }
 
-    fn refresh_actions(&mut self, cx: &mut Ctx) {
+    /// Says why the stack buttons are disabled when `docker compose` is missing.
+    fn refresh_compose_note(&mut self, cx: &mut Ctx) {
         let stacks = self.rows.iter().any(|r| matches!(r, Row::Group { .. }));
         let notice = if stacks && cx.snap.compose_available == Some(false) {
             cx.t.compose_missing()
@@ -1361,7 +1368,8 @@ fn container_grid_row(row: &Row, cx: &Ctx, updates: &HashMap<String, Freshness>)
     let connected = cx.connected();
     let button =
         |action: &'static str, icon: &VectorIcon| row_button(t, action, icon).enabled(connected);
-    const ACTIONS: usize = 4;
+    /// The column that holds the row's buttons.
+    const ACTIONS_COLUMN: usize = 4;
     let stack_busy = |project: &str| {
         !connected
             || cx.snap.compose_available != Some(true)
@@ -1464,7 +1472,7 @@ fn container_grid_row(row: &Row, cx: &Ctx, updates: &HashMap<String, Freshness>)
             .detail(1, engine::short_id(&c.id))
             .detail(2, c.ports.join(", "))
             .detail(3, model::freshness_note(updates.get(&c.id), t))
-            .buttons(ACTIONS, buttons)
+            .buttons(ACTIONS_COLUMN, buttons)
         }
     }
 }
@@ -2395,7 +2403,7 @@ impl Detail {
 
 // ---- resource lists ----
 
-/// A resource list whose rows end in buttons (see [`List::ACTIONS`]).
+/// A resource list whose rows end in buttons (see [`List::actions_column`]).
 struct List {
     empty: Note,
     table: Grid,
