@@ -7,8 +7,8 @@ use crate::backend::{Backend, UiEvent};
 use crate::config::Config;
 use crate::dto::{
     CleanupScope, ComposeCommand, ContainerAction, ContainerUpdate, ContextEntry, ExecShell,
-    InspectKind, Notice, Op, PruneKind, RunForm, RunTemplate, SkippedSetting, UiError, UiErrorKind,
-    UpdateCheck, UpdateOutcome,
+    InspectKind, Notice, Op, OpKey, PruneKind, RunForm, RunTemplate, SkippedSetting, UiError,
+    UiErrorKind, UpdateCheck, UpdateOutcome,
 };
 use crate::{run_spec, state};
 
@@ -100,9 +100,9 @@ pub fn container_action(app: &Backend, id: String, action: ContainerAction) -> R
         ContainerAction::Remove { .. } => &[ResourceKind::Container, ResourceKind::Image],
         _ => &[ResourceKind::Container],
     };
-    let target = id.clone();
-    let start = move || engine.container_action(&target, action.into());
-    state::run_op(app, id, kinds, Op::Container(action), start, |_, ()| {})
+    let key = OpKey::Container(id.clone());
+    let start = move || engine.container_action(&id, action.into());
+    state::run_op(app, key, kinds, Op::Container(action), start, |_, ()| {})
 }
 
 /// Updates container `id` (named `name`): pulls the image it was created from and,
@@ -111,14 +111,14 @@ pub fn container_action(app: &Backend, id: String, action: ContainerAction) -> R
 /// Containers of a compose project are refused (their stack's Pull and Up do this).
 pub fn update_container(app: &Backend, id: String, name: String) -> R<()> {
     let engine = app.state().engine()?;
-    let target = id.clone();
+    let key = OpKey::Container(id.clone());
     let start = move || {
-        let task = engine.update_container(&target);
+        let task = engine.update_container(&id);
         async move { update_outcome(task.await) }
     };
     state::run_op(
         app,
-        id,
+        key,
         &[ResourceKind::Container, ResourceKind::Image],
         Op::Update,
         start,
@@ -156,7 +156,7 @@ pub fn container_network(app: &Backend, id: String, network: String, connect: bo
     } else {
         Op::DisconnectNetwork(network.clone())
     };
-    let key = format!("network:{id}");
+    let key = OpKey::ContainerNetworks(id.clone());
     let start = move || {
         if connect {
             engine.connect_network(&network, &id)
@@ -215,7 +215,7 @@ pub fn run_container(app: &Backend, form: &RunForm) -> R<()> {
     let start = move || engine.run_container(spec);
     state::run_op(
         app,
-        format!("run:{label}"),
+        OpKey::Run(label.clone()),
         &[ResourceKind::Container, ResourceKind::Volume],
         Op::Run(image),
         start,
@@ -295,11 +295,11 @@ pub async fn inspect(app: Backend, kind: InspectKind, id: String) -> R<String> {
 
 pub fn remove_image(app: &Backend, id: String, force: bool) -> R<()> {
     let engine = app.state().engine()?;
-    let target = id.clone();
-    let start = move || engine.remove_image(&target, force);
+    let key = OpKey::Image(id.clone());
+    let start = move || engine.remove_image(&id, force);
     state::run_op(
         app,
-        id,
+        key,
         &[ResourceKind::Image],
         Op::RemoveImage,
         start,
@@ -309,10 +309,9 @@ pub fn remove_image(app: &Backend, id: String, force: bool) -> R<()> {
 
 pub fn remove_volume(app: &Backend, name: String) -> R<()> {
     let engine = app.state().engine()?;
-    let what = Op::RemoveVolume(name.clone());
-    let target = name.clone();
-    let start = move || engine.remove_volume(&target);
-    state::run_op(app, name, &[ResourceKind::Volume], what, start, |_, ()| {})
+    let (key, what) = (OpKey::Volume(name.clone()), Op::RemoveVolume(name.clone()));
+    let start = move || engine.remove_volume(&name);
+    state::run_op(app, key, &[ResourceKind::Volume], what, start, |_, ()| {})
 }
 
 /// Runs `op` on every item as its own operation, so one refusal (say, a volume still
@@ -355,11 +354,11 @@ pub fn remove_networks(app: &Backend, ids: Vec<String>) -> R<()> {
 
 pub fn remove_network(app: &Backend, id: String) -> R<()> {
     let engine = app.state().engine()?;
-    let target = id.clone();
-    let start = move || engine.remove_network(&target);
+    let key = OpKey::Network(id.clone());
+    let start = move || engine.remove_network(&id);
     state::run_op(
         app,
-        id,
+        key,
         &[ResourceKind::Network],
         Op::RemoveNetwork,
         start,
@@ -389,7 +388,10 @@ pub(crate) fn valid_name(name: &str) -> R<String> {
 pub fn create_volume(app: &Backend, name: &str) -> R<()> {
     let name = valid_name(name)?;
     let engine = app.state().engine()?;
-    let (key, what) = (format!("new-volume:{name}"), Op::CreateVolume(name.clone()));
+    let (key, what) = (
+        OpKey::NewVolume(name.clone()),
+        Op::CreateVolume(name.clone()),
+    );
     let start = move || engine.create_volume(&name);
     state::run_op(app, key, &[ResourceKind::Volume], what, start, |_, ()| {})
 }
@@ -398,14 +400,12 @@ pub fn create_network(app: &Backend, name: &str) -> R<()> {
     let name = valid_name(name)?;
     let engine = app.state().engine()?;
     let (key, what) = (
-        format!("new-network:{name}"),
+        OpKey::NewNetwork(name.clone()),
         Op::CreateNetwork(name.clone()),
     );
     let start = move || engine.create_network(&name);
     state::run_op(app, key, &[ResourceKind::Network], what, start, |_, ()| {})
 }
-
-pub const PRUNE_PENDING_KEY: &str = "prune";
 
 const ALL_RESOURCES: &[ResourceKind] = &[
     ResourceKind::Container,
@@ -419,7 +419,7 @@ pub fn prune(app: &Backend, kind: PruneKind) -> R<()> {
     let start = move || engine.prune(kind.into());
     state::run_op(
         app,
-        PRUNE_PENDING_KEY.into(),
+        OpKey::Prune,
         ALL_RESOURCES,
         Op::Prune(kind),
         start,
@@ -440,7 +440,7 @@ pub fn prune(app: &Backend, kind: PruneKind) -> R<()> {
 }
 
 /// Runs a multi-resource cleanup in dependency order (`Containers -> Networks -> Images
-/// -> Volumes -> BuildCache`), sharing the `"prune"` lease with single-page prunes.
+/// -> Volumes -> BuildCache`), sharing [`OpKey::Prune`] with single-page prunes.
 pub fn cleanup(app: &Backend, scope: CleanupScope) -> R<()> {
     if scope.is_empty() {
         return Err(invalid("Select at least one item to clean up."));
@@ -450,7 +450,7 @@ pub fn cleanup(app: &Backend, scope: CleanupScope) -> R<()> {
     let start = move || engine.cleanup(scope);
     state::run_op(
         app,
-        PRUNE_PENDING_KEY.into(),
+        OpKey::Prune,
         ALL_RESOURCES,
         Op::Cleanup,
         start,
@@ -739,7 +739,7 @@ mod tests {
         let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<Result<(), engine::EngineError>>();
         crate::state::run_op(
             &app,
-            super::PRUNE_PENDING_KEY.into(),
+            super::OpKey::Prune,
             &[],
             super::Op::Prune(super::PruneKind::Images),
             move || async move { hold_rx.await.unwrap() },
@@ -748,7 +748,7 @@ mod tests {
         .unwrap();
         let conflict = crate::state::run_op(
             &app,
-            super::PRUNE_PENDING_KEY.into(),
+            super::OpKey::Prune,
             &[],
             super::Op::Cleanup,
             || async { Ok(()) },

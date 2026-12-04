@@ -442,10 +442,7 @@ pub fn snapshot_api_version(snap: &Snapshot) -> Option<&str> {
 
 pub fn cleanup_preview(snap: &Snapshot, form: &CleanupForm, t: Tr) -> CleanupPreview {
     let connected = matches!(snap.conn, ConnState::Connected { .. });
-    let prune_pending = snap
-        .pending
-        .iter()
-        .any(|k| k == crate::commands::PRUNE_PENDING_KEY);
+    let prune_pending = snap.pending.contains(&crate::dto::OpKey::Prune);
 
     let stopped = snap
         .containers

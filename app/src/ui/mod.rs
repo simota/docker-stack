@@ -31,8 +31,8 @@ use crate::backend::{Backend, UiEvent};
 use crate::commands;
 use crate::config::{Config, ThemePref};
 use crate::dto::{
-    CleanupScope, ComposeCommand, ConnState, ContainerAction, ContextEntry, NoticeKind, PruneKind,
-    Snapshot,
+    CleanupScope, ComposeCommand, ConnState, ContainerAction, ContextEntry, NoticeKind, OpKey,
+    PruneKind, Snapshot,
 };
 use i18n::{Lang, Tr};
 use model::{CleanupForm, CleanupToggle, ConnView, Tone};
@@ -992,10 +992,7 @@ impl DockerScreen {
             });
         }
         // Fixed labels follow a language change.
-        let prune_pending = snap
-            .pending
-            .iter()
-            .any(|k| k == commands::PRUNE_PENDING_KEY);
+        let prune_pending = snap.pending.contains(&OpKey::Prune);
         let cleanup_label = if prune_pending {
             t.cleanup_in_progress()
         } else {

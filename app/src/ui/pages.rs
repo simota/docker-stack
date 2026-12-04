@@ -28,8 +28,8 @@ use crate::commands;
 use crate::config::{LOG_LINES_MAX, LOG_LINES_MIN, LanguagePref, ThemePref};
 use crate::dto::{
     ComposeCommand, ConnState, Container, ContainerAction, ContainerState, ExecOutput, ExecShell,
-    Freshness, InspectKind, LogStream, PruneKind, RestartChoice, RunForm, RunResult, RunTemplate,
-    StatsEvent, UiError, UpdateCheck,
+    Freshness, InspectKind, LogStream, OpKey, PruneKind, RestartChoice, RunForm, RunResult,
+    RunTemplate, StatsEvent, UiError, UpdateCheck,
 };
 use crate::run_spec;
 
@@ -1352,7 +1352,10 @@ fn container_grid_row(row: &Row, cx: &Ctx, updates: &HashMap<String, Freshness>)
     let stack_busy = |project: &str| {
         !connected
             || cx.snap.compose_available != Some(true)
-            || cx.snap.pending.contains(&format!("compose:{project}"))
+            || cx
+                .snap
+                .pending
+                .contains(&OpKey::Compose(project.to_owned()))
     };
     let compose = |action: &'static str, label: &str, busy: bool| {
         CellButton::new(action)
@@ -1408,7 +1411,7 @@ fn container_grid_row(row: &Row, cx: &Ctx, updates: &HashMap<String, Freshness>)
                 Some(l) => format!("{} ({})", l.service, c.name),
                 None => c.name.clone(),
             };
-            let busy = cx.snap.pending.contains(&c.id);
+            let busy = cx.snap.pending.contains(&OpKey::Container(c.id.clone()));
             let running = model::is_running(c);
             let mut buttons = if c.state == ContainerState::Paused {
                 vec![button("resume", &i.play), button("stop", &i.stop)]

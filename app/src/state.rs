@@ -6,7 +6,7 @@
 //!   event stream says that kind changed (debounced). Missed events converge on reconnect.
 //! - Changes are pushed to the UI as delta patches, throttled to one per `EMIT_EVERY`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,7 +21,9 @@ use tokio::task::JoinHandle;
 
 use crate::backend::{Backend, UiEvent};
 
-use crate::dto::{self, ConnState, Notice, Op, RunResult, Snapshot, StatePatch, Target, UiError};
+use crate::dto::{
+    self, ConnState, Notice, Op, OpKey, RunResult, Snapshot, StatePatch, Target, UiError,
+};
 
 const MAX_BACKOFF_SECS: u32 = 30;
 const DEBOUNCE: Duration = Duration::from_millis(100);
@@ -263,6 +265,68 @@ struct DirtySlices {
     usage: bool,
 }
 
+/// The keys running operations hold (see [`OpKey`]): the one place that decides
+/// whether an item is busy, for `run_op` and compose commands alike.
+#[derive(Default)]
+struct Leases {
+    held: BTreeMap<OpKey, Lease>,
+    next_id: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Lease {
+    id: u64,
+    /// A daemon request keeps running across a reconnect, so its key stays taken until
+    /// it ends; a compose command is aborted by a reconnect, so its key is freed then.
+    survives_reconnect: bool,
+}
+
+impl Leases {
+    /// Takes `key` for a new operation and returns the operation's id, or `None` while
+    /// another operation holds it.
+    fn take(&mut self, key: &OpKey, survives_reconnect: bool) -> Option<u64> {
+        if self.held.contains_key(key) {
+            return None;
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        self.held.insert(
+            key.clone(),
+            Lease {
+                id,
+                survives_reconnect,
+            },
+        );
+        Some(id)
+    }
+
+    /// Frees `key` if operation `id` still holds it (a later operation may hold it now).
+    fn release(&mut self, key: &OpKey, id: u64) -> bool {
+        if self.held.get(key).is_some_and(|l| l.id == id) {
+            self.held.remove(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Frees `key` whichever operation holds it (the operation was cancelled).
+    fn release_any(&mut self, key: &OpKey) -> bool {
+        self.held.remove(key).is_some()
+    }
+
+    /// A reconnect aborted the operations that do not survive it: frees their keys.
+    fn reconnected(&mut self) -> bool {
+        let before = self.held.len();
+        self.held.retain(|_, l| l.survives_reconnect);
+        self.held.len() != before
+    }
+
+    fn keys(&self) -> Vec<OpKey> {
+        self.held.keys().cloned().collect()
+    }
+}
+
 struct InternalComposeRun {
     project: String,
     command: String,
@@ -293,11 +357,7 @@ struct Inner<C = Engine> {
     images: Vec<engine::ImageSummary>,
     volumes: Vec<engine::VolumeSummary>,
     networks: Vec<engine::NetworkSummary>,
-    pending: BTreeSet<String>,
-    /// The busy keys `run_op` took, each with the operation holding it. They stay
-    /// taken across a reconnect until that operation ends: its request keeps running.
-    op_keys: HashMap<String, u64>,
-    next_op: u64,
+    leases: Leases,
     pulls: BTreeMap<String, PullState>,
     pull_tasks: BTreeMap<String, TaskHandle>,
     compose_runs: BTreeMap<String, InternalComposeRun>,
@@ -355,9 +415,7 @@ impl<C> Inner<C> {
             images: Vec::new(),
             volumes: Vec::new(),
             networks: Vec::new(),
-            pending: BTreeSet::new(),
-            op_keys: HashMap::new(),
-            next_op: 0,
+            leases: Leases::default(),
             pulls: BTreeMap::new(),
             pull_tasks: BTreeMap::new(),
             compose_runs: BTreeMap::new(),
@@ -427,10 +485,7 @@ impl<C> Inner<C> {
     }
 
     fn abort_in_flight(&mut self) {
-        let before = self.pending.len();
-        let ops = &self.op_keys;
-        self.pending.retain(|k| ops.contains_key(k));
-        if self.pending.len() != before {
+        if self.leases.reconnected() {
             self.dirty_slices.pending = true;
         }
         if !self.pulls.is_empty() {
@@ -505,7 +560,7 @@ impl<C> Inner<C> {
             images: self.images.iter().map(Into::into).collect(),
             volumes: self.dto_volumes(),
             networks: self.networks.iter().map(Into::into).collect(),
-            pending: self.pending.iter().cloned().collect(),
+            pending: self.leases.keys(),
             pulls: self.dto_pulls(),
             compose_runs: self.dto_compose_runs(),
             compose_available: self.compose_available,
@@ -542,7 +597,7 @@ impl<C> Inner<C> {
             networks: d
                 .networks
                 .then(|| self.networks.iter().map(Into::into).collect()),
-            pending: d.pending.then(|| self.pending.iter().cloned().collect()),
+            pending: d.pending.then(|| self.leases.keys()),
             pulls: d.pulls.then(|| self.dto_pulls()),
             compose_runs: d.compose_runs.then(|| self.dto_compose_runs()),
             compose_available: self.compose_available,
@@ -1287,7 +1342,7 @@ fn busy(what: &str) -> UiError {
 /// task runs as soon as it is made, so a refused second click sends nothing.
 pub fn run_op<T, F>(
     app: &Backend,
-    key: String,
+    key: OpKey,
     kinds: &'static [ResourceKind],
     what: Op,
     start: impl FnOnce() -> F,
@@ -1309,7 +1364,7 @@ where
 
 fn run_op_with<D, T, F>(
     driver: &D,
-    key: String,
+    key: OpKey,
     kinds: &'static [ResourceKind],
     what: Op,
     start: impl FnOnce() -> F,
@@ -1322,12 +1377,9 @@ where
 {
     let (generation, op_id) = {
         let mut inner = driver.state().lock();
-        if !inner.pending.insert(key.clone()) {
+        let Some(op_id) = inner.leases.take(&key, true) else {
             return Err(busy("An operation on this item"));
-        }
-        inner.next_op += 1;
-        let op_id = inner.next_op;
-        inner.op_keys.insert(key.clone(), op_id);
+        };
         inner.dirty_slices.pending = true;
         (inner.generation, op_id)
     };
@@ -1338,11 +1390,8 @@ where
         let result = op.await;
         {
             let mut inner = task_driver.state().lock();
-            if inner.op_keys.get(&key) == Some(&op_id) {
-                inner.op_keys.remove(&key);
-                if inner.pending.remove(&key) {
-                    inner.dirty_slices.pending = true;
-                }
+            if inner.leases.release(&key, op_id) {
+                inner.dirty_slices.pending = true;
             }
         }
         changed_with(&task_driver);
@@ -1461,12 +1510,12 @@ fn compose_with<D: Driver>(
     labels: engine::ComposeLabels,
     command: engine::ComposeCommand,
 ) -> Result<(), UiError> {
-    let key = format!("compose:{}", labels.project);
+    let key = OpKey::Compose(labels.project.clone());
     {
         let mut inner = driver.state().lock();
-        if !inner.pending.insert(key.clone()) {
+        let Some(op_id) = inner.leases.take(&key, false) else {
             return Err(busy(&format!("A compose command for {}", labels.project)));
-        }
+        };
         inner.dirty_slices.pending = true;
         let generation = inner.generation;
         let target = inner.target.clone();
@@ -1513,7 +1562,7 @@ fn compose_with<D: Driver>(
                                 Err(e) => RunResult::Failed { message: e.clone() },
                             };
                             inner.dirty_slices.compose_runs = true;
-                            if inner.pending.remove(&key) {
+                            if inner.leases.release(&key, op_id) {
                                 inner.dirty_slices.pending = true;
                             }
                             inner.compose_tasks.remove(&task_project);
@@ -1544,7 +1593,7 @@ fn compose_with<D: Driver>(
                     false
                 } else {
                     inner.compose_tasks.remove(&task_project);
-                    let was_pending = inner.pending.remove(&key);
+                    let was_pending = inner.leases.release(&key, op_id);
                     if was_pending {
                         inner.dirty_slices.pending = true;
                     }
@@ -1576,7 +1625,7 @@ pub fn cancel_compose(app: &Backend, project: &str) -> Result<(), UiError> {
 }
 
 fn cancel_compose_with<D: Driver>(driver: &D, project: &str) -> Result<(), UiError> {
-    let key = format!("compose:{project}");
+    let key = OpKey::Compose(project.to_owned());
     let task = {
         let mut inner = driver.state().lock();
         let Some(task) = inner.compose_tasks.remove(project) else {
@@ -1585,7 +1634,7 @@ fn cancel_compose_with<D: Driver>(driver: &D, project: &str) -> Result<(), UiErr
                 message: format!("No running compose command for {project}."),
             });
         };
-        if inner.pending.remove(&key) {
+        if inner.leases.release_any(&key) {
             inner.dirty_slices.pending = true;
         }
         if let Some(run) = inner.compose_runs.get_mut(project) {
@@ -1719,14 +1768,45 @@ mod tests {
             scope: "local".into(),
             internal: false,
         });
-        s.pending.insert("x".into());
+        // A compose command is aborted by the reconnect; a daemon request is not.
+        s.leases.take(&OpKey::Compose("x".into()), false).unwrap();
+        s.leases.take(&OpKey::Container("c".into()), true).unwrap();
         assert_eq!(
             s.apply_error(&EngineError::Transport("closed".into())),
             Next::RetryIn(1)
         );
         assert!(matches!(s.conn, ConnState::Reconnecting { .. }));
         assert_eq!(s.networks.len(), 1);
-        assert!(s.pending.is_empty());
+        assert_eq!(s.leases.keys(), [OpKey::Container("c".into())]);
+    }
+
+    #[test]
+    fn a_lease_is_held_until_its_own_operation_releases_it() {
+        let mut leases = Leases::default();
+        let key = OpKey::Volume("data".into());
+        let first = leases.take(&key, true).unwrap();
+        assert_eq!(leases.take(&key, true), None);
+        assert!(leases.release(&key, first));
+        // A later operation holds the key now: the first one ending again frees nothing.
+        let second = leases.take(&key, true).unwrap();
+        assert!(!leases.release(&key, first));
+        assert_eq!(leases.keys(), std::slice::from_ref(&key));
+        assert!(leases.release_any(&key));
+        assert!(!leases.release(&key, second));
+        assert!(leases.keys().is_empty());
+    }
+
+    /// Keys of different kinds never collide, whatever the names: a volume called
+    /// `prune` used to share the string key of Prune and Clean up.
+    #[test]
+    fn keys_of_different_kinds_do_not_collide() {
+        let mut leases = Leases::default();
+        leases.take(&OpKey::Prune, true).unwrap();
+        leases.take(&OpKey::Volume("prune".into()), true).unwrap();
+        leases.take(&OpKey::Container("abc".into()), true).unwrap();
+        leases.take(&OpKey::Image("abc".into()), true).unwrap();
+        leases.take(&OpKey::Compose("abc".into()), false).unwrap();
+        assert_eq!(leases.keys().len(), 5);
     }
 
     #[test]
@@ -2043,8 +2123,8 @@ mod tests {
         panic!("condition not reached within {limit:?}");
     }
 
-    fn is_pending(driver: &FakeDriver, key: &str) -> bool {
-        driver.state().snapshot().pending.iter().any(|p| p == key)
+    fn is_pending(driver: &FakeDriver, key: &OpKey) -> bool {
+        driver.state().snapshot().pending.contains(key)
     }
 
     const LISTS: &[ResourceKind] = &[
@@ -2072,20 +2152,20 @@ mod tests {
         };
         run_op_with(
             &driver,
-            "remove:a".into(),
+            OpKey::Volume("a".into()),
             &[],
             Op::RemoveVolume("a".into()),
             move || op,
             on_ok,
         )
         .unwrap();
-        assert!(is_pending(&driver, "remove:a"));
+        assert!(is_pending(&driver, &OpKey::Volume("a".into())));
 
         // The refused second click sends nothing: its request is never made.
         let started = AtomicUsize::new(0);
         let again = run_op_with(
             &driver,
-            "remove:a".into(),
+            OpKey::Volume("a".into()),
             &[],
             Op::RemoveVolume("a".into()),
             || {
@@ -2099,7 +2179,7 @@ mod tests {
         // Another item is not blocked.
         run_op_with(
             &driver,
-            "remove:b".into(),
+            OpKey::Volume("b".into()),
             &[],
             Op::RemoveVolume("b".into()),
             || async { Ok(()) },
@@ -2108,7 +2188,7 @@ mod tests {
         .unwrap();
 
         done_tx.send(()).unwrap();
-        settle_until(|| !is_pending(&driver, "remove:a")).await;
+        settle_until(|| !is_pending(&driver, &OpKey::Volume("a".into()))).await;
         settle_until(|| ran.load(Ordering::SeqCst) == 1).await;
         assert!(driver.state().snapshot().pending.is_empty());
     }
@@ -2126,7 +2206,7 @@ mod tests {
 
         run_op_with(
             &driver,
-            "prune:x".into(),
+            OpKey::Prune,
             LISTS,
             Op::Prune(dto::PruneKind::Images),
             || async { Ok(()) },
@@ -2153,7 +2233,7 @@ mod tests {
 
         run_op_with(
             &driver,
-            "remove:a".into(),
+            OpKey::Volume("a".into()),
             LISTS,
             Op::RemoveVolume("a".into()),
             || async { Err::<(), _>(EngineError::Local("in use".into())) },
@@ -2182,7 +2262,7 @@ mod tests {
         let driver = connected(backend).await;
         run_op_with(
             &driver,
-            "stop:a".into(),
+            OpKey::Container("a".into()),
             &[],
             Op::Container(dto::ContainerAction::Stop),
             || async { Err::<(), _>(EngineError::Transport("closed".into())) },
@@ -2204,7 +2284,7 @@ mod tests {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         run_op_with(
             &driver,
-            "stop:a".into(),
+            OpKey::Container("a".into()),
             &[],
             Op::Container(dto::ContainerAction::Stop),
             move || async move {
@@ -2218,10 +2298,10 @@ mod tests {
         settle_until(|| is_connected(&driver)).await;
 
         // The request is still running, so a second one on the same item is refused.
-        assert!(is_pending(&driver, "stop:a"));
+        assert!(is_pending(&driver, &OpKey::Container("a".into())));
         let again = run_op_with(
             &driver,
-            "stop:a".into(),
+            OpKey::Container("a".into()),
             &[],
             Op::Container(dto::ContainerAction::Stop),
             || async { Ok(()) },
@@ -2230,7 +2310,7 @@ mod tests {
         assert_eq!(again.unwrap_err().kind, dto::UiErrorKind::Conflict);
 
         done_tx.send(()).unwrap();
-        settle_until(|| !is_pending(&driver, "stop:a")).await;
+        settle_until(|| !is_pending(&driver, &OpKey::Container("a".into()))).await;
         settle_until(|| !driver.0.notices.lock().unwrap().is_empty()).await;
         let notices = driver.0.notices.lock().unwrap().clone();
         assert!(
@@ -2249,7 +2329,7 @@ mod tests {
         let cleared = driver.0.cleared_streams.load(Ordering::SeqCst);
         run_op_with(
             &driver,
-            "remove:a".into(),
+            OpKey::Volume("a".into()),
             &[],
             Op::RemoveVolume("a".into()),
             || async { Err::<(), _>(EngineError::Timeout("timed out after 120s".into())) },
@@ -2809,7 +2889,7 @@ mod tests {
                     .state()
                     .snapshot()
                     .pending
-                    .contains(&format!("compose:proj-{p:02}"))
+                    .contains(&OpKey::Compose(format!("proj-{p:02}")))
                 {
                     break;
                 }
@@ -3396,7 +3476,7 @@ mod tests {
                 message: "no such service: web".into()
             }
         );
-        assert!(!is_pending(&driver, "compose:shop"));
+        assert!(!is_pending(&driver, &OpKey::Compose("shop".into())));
     }
 
     #[tokio::test]
@@ -3408,7 +3488,7 @@ mod tests {
         let driver = connected(backend).await;
 
         compose_with(&driver, labels("shop"), engine::ComposeCommand::Up).unwrap();
-        settle_until(|| !is_pending(&driver, "compose:shop")).await;
+        settle_until(|| !is_pending(&driver, &OpKey::Compose("shop".into()))).await;
         assert_eq!(
             compose_run(&driver, "shop").unwrap().result,
             RunResult::Failed {

@@ -346,8 +346,8 @@ pub struct Snapshot {
     pub images: Vec<Image>,
     pub volumes: Vec<Volume>,
     pub networks: Vec<Network>,
-    /// Ids (or `compose:<project>`, `prune`) with an operation in flight.
-    pub pending: Vec<String>,
+    /// The items with an operation in flight (see [`OpKey`]).
+    pub pending: Vec<OpKey>,
     pub pulls: Vec<Pull>,
     pub compose_runs: Vec<ComposeRun>,
     pub compose_available: Option<bool>,
@@ -366,7 +366,7 @@ pub struct StatePatch {
     pub images: Option<Vec<Image>>,
     pub volumes: Option<Vec<Volume>>,
     pub networks: Option<Vec<Network>>,
-    pub pending: Option<Vec<String>>,
+    pub pending: Option<Vec<OpKey>>,
     pub pulls: Option<Vec<Pull>>,
     pub compose_runs: Option<Vec<ComposeRun>>,
     pub compose_available: Option<bool>,
@@ -378,6 +378,33 @@ pub struct StatePatch {
 pub enum NoticeKind {
     Success,
     Error,
+}
+
+/// What a running operation holds: while it runs, a second operation with the same key
+/// is refused, and the UI shows the item as busy. The backend picks the key for each
+/// operation (`crate::commands`); the UI asks with the same variant, never a string.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OpKey {
+    /// A container (by id): its actions, Update and Remove.
+    Container(String),
+    /// Connecting a container (by id) to networks or disconnecting it.
+    ContainerNetworks(String),
+    /// Running a container named this (or from this image when it has no name).
+    Run(String),
+    /// An image (by id).
+    Image(String),
+    /// A volume (by name).
+    Volume(String),
+    /// Creating a volume with this name.
+    NewVolume(String),
+    /// A network (by id).
+    Network(String),
+    /// Creating a network with this name.
+    NewNetwork(String),
+    /// A `docker compose` command for this project.
+    Compose(String),
+    /// Prune and Clean up: one at a time across every resource kind.
+    Prune,
 }
 
 /// An operation the backend runs for the UI, as a [`Notice`] names it.
