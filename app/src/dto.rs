@@ -31,7 +31,17 @@ impl UiError {
                 UiErrorKind::Conflict
             }
             Refusal::NoComposeRun(_) | Refusal::ExecEnded => UiErrorKind::NotFound,
-            _ => UiErrorKind::Local,
+            Refusal::CannotStartDaemon { .. }
+            | Refusal::UnknownComposeProject(_)
+            | Refusal::UnknownContext(_)
+            | Refusal::UnsupportedContext { .. }
+            | Refusal::ContextsUnavailable(_)
+            | Refusal::SettingsNotSaved(_)
+            | Refusal::BadName
+            | Refusal::NothingToCleanUp
+            | Refusal::BadImageReference
+            | Refusal::NoImageToRun
+            | Refusal::Input { .. } => UiErrorKind::Local,
         };
         UiError {
             kind,
@@ -248,7 +258,8 @@ pub enum ConnState {
     Connected {
         info: EngineInfo,
     },
-    /// Was connected and lost it; lists are kept (stale). Retrying automatically.
+    /// Was connected and lost it; lists are kept (stale). Retrying automatically after
+    /// `retry_in` seconds.
     Reconnecting {
         error: UiError,
         retry_in: u32,
@@ -526,13 +537,16 @@ pub struct Snapshot {
     pub pending: Vec<OpKey>,
     pub pulls: Vec<Pull>,
     pub compose_runs: Vec<ComposeRun>,
+    /// Whether `docker compose` runs; `None` until it has been checked.
     pub compose_available: Option<bool>,
     pub usage: SystemUsage,
     pub daemon: DaemonStatus,
 }
 
-/// Incremental state delta: unchanged resource slices are `None` so high-rate
-/// progress ticks (`pull`, `compose`) do not clone unaffected lists.
+/// Incremental state delta: the list fields (`containers` to `compose_runs`, and
+/// `usage`) are `None` when unchanged, so high-rate progress ticks (`pull`,
+/// `compose`) do not clone unaffected lists. `conn`, `target`, `compose_available`
+/// and `daemon` are sent whole every time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatePatch {
     pub revision: u32,
@@ -545,6 +559,7 @@ pub struct StatePatch {
     pub pending: Option<Vec<OpKey>>,
     pub pulls: Option<Vec<Pull>>,
     pub compose_runs: Option<Vec<ComposeRun>>,
+    /// Whether `docker compose` runs; `None` until it has been checked (not "unchanged").
     pub compose_available: Option<bool>,
     pub usage: Option<SystemUsage>,
     pub daemon: DaemonStatus,

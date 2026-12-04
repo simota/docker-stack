@@ -385,23 +385,16 @@ pub fn create_network(app: &Backend, name: &str) -> R<()> {
     state::run_op(app, key, &[ResourceKind::Network], what, start, |_, ()| {})
 }
 
-const ALL_RESOURCES: &[ResourceKind] = &[
-    ResourceKind::Container,
-    ResourceKind::Image,
-    ResourceKind::Volume,
-    ResourceKind::Network,
-];
-
 pub fn prune(app: &Backend, kind: PruneKind) -> R<()> {
     let engine = app.state().engine()?;
     let start = move || engine.prune(kind.into());
     state::run_op(
         app,
         OpKey::Prune,
-        ALL_RESOURCES,
+        &state::LISTED_KINDS,
         Op::Prune(kind),
         start,
-        // `run_op` re-lists ALL once the prune is done and, since ALL includes images,
+        // `run_op` re-lists every kind once the prune is done and, since that includes images,
         // re-reads disk usage too: build cache has no events, so that is what updates
         // the DISK meter now.
         move |app, r: engine::PruneReport| {
@@ -429,7 +422,7 @@ pub fn cleanup(app: &Backend, scope: CleanupScope) -> R<()> {
     state::run_op(
         app,
         OpKey::Prune,
-        ALL_RESOURCES,
+        &state::LISTED_KINDS,
         Op::Cleanup,
         start,
         move |app, r: engine::CleanupReport| {

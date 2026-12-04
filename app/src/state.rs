@@ -872,12 +872,7 @@ fn connect_with<D: Driver>(driver: &D, new_target: Option<ConnectTarget>) {
             (Next::Done, Some(engine)) => {
                 start_events_with(&task_driver, generation, engine.clone());
                 start_usage_with(&task_driver, generation, engine);
-                for k in [
-                    ResourceKind::Container,
-                    ResourceKind::Image,
-                    ResourceKind::Volume,
-                    ResourceKind::Network,
-                ] {
+                for k in LISTED_KINDS {
                     refresh_with(&task_driver, k);
                 }
             }
@@ -1220,9 +1215,7 @@ fn on_event_with<D: Driver>(driver: &D, generation: u64, ev: engine::EngineEvent
                 let mut inner = task_driver.state().lock();
                 inner.refresh_scheduled = false;
                 let kinds: Vec<ResourceKind> = inner.dirty.drain().collect();
-                let disk_dirty = kinds
-                    .iter()
-                    .any(|k| matches!(k, ResourceKind::Image | ResourceKind::Volume));
+                let disk_dirty = kinds.iter().any(|k| changes_disk_usage(*k));
                 (kinds, disk_dirty.then(|| inner.disk_notify.clone()))
             };
             if let Some(n) = disk_notify {
@@ -1236,6 +1229,22 @@ fn on_event_with<D: Driver>(driver: &D, generation: u64, ev: engine::EngineEvent
 }
 
 // ---- lists ----
+
+/// The resource kinds the app lists, and re-lists after an operation that may touch
+/// any of them.
+pub const LISTED_KINDS: [ResourceKind; 4] = [
+    ResourceKind::Container,
+    ResourceKind::Image,
+    ResourceKind::Volume,
+    ResourceKind::Network,
+];
+
+/// Whether a change to `kind` calls for re-reading disk usage: images and volumes.
+/// A re-read covers every part, so containers' writable layers and build cache
+/// (which has no events) are brought up to date with it.
+fn changes_disk_usage(kind: ResourceKind) -> bool {
+    matches!(kind, ResourceKind::Image | ResourceKind::Volume)
+}
 
 fn refresh_with<D: Driver>(driver: &D, kind: ResourceKind) {
     if kind == ResourceKind::Other {
@@ -1297,7 +1306,7 @@ fn refresh_with<D: Driver>(driver: &D, kind: ResourceKind) {
             ResourceKind::Image => store!(engine.images(), images, images),
             ResourceKind::Volume => store!(engine.volumes(), volumes, volumes),
             ResourceKind::Network => store!(engine.networks(), networks, networks),
-            ResourceKind::Other => return,
+            ResourceKind::Other => unreachable!("refresh_with returns early for Other"),
         }
         if changed {
             changed_with(&task_driver);
@@ -1312,12 +1321,7 @@ pub fn refresh_all(app: &Backend) {
 fn refresh_all_with<D: Driver>(driver: &D) {
     refresh_capacity_with(driver);
     driver.state().lock().disk_notify.notify_one();
-    for k in [
-        ResourceKind::Container,
-        ResourceKind::Image,
-        ResourceKind::Volume,
-        ResourceKind::Network,
-    ] {
+    for k in LISTED_KINDS {
         refresh_with(driver, k);
     }
 }
@@ -1388,10 +1392,7 @@ where
         match result {
             Ok(v) => {
                 on_ok(&task_driver, v);
-                if kinds
-                    .iter()
-                    .any(|k| matches!(k, ResourceKind::Image | ResourceKind::Volume))
-                {
+                if kinds.iter().any(|k| changes_disk_usage(*k)) {
                     task_driver.state().lock().disk_notify.notify_one();
                 }
                 for k in kinds {
@@ -1657,8 +1658,9 @@ fn dismiss_compose_with<D: Driver>(driver: &D, project: &str) {
 }
 
 pub fn set_compose_available(app: &Backend, available: bool) {
-    NativeDriver(app.clone()).state().lock().compose_available = Some(available);
-    changed_with(&NativeDriver(app.clone()));
+    let driver = NativeDriver(app.clone());
+    driver.state().lock().compose_available = Some(available);
+    changed_with(&driver);
 }
 
 #[cfg(test)]
