@@ -19,6 +19,10 @@ const START_TIMEOUT: Duration = Duration::from_secs(120);
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
 const READY_POLL: Duration = Duration::from_secs(1);
 
+/// Where fdock's `make install` puts the binary with its default `PREFIX`.
+/// An app started from Finder does not inherit the shell's `PATH`.
+const FDOCK_PROGRAM: &str = "/usr/local/bin/fdock";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Os {
     Linux,
@@ -70,11 +74,20 @@ pub(crate) fn start_command_for(
             program: "/usr/bin/open",
             args: &["-a", "Docker"],
         }),
+        Os::MacOs
+            if home.is_some_and(|h| socket == crate::target::fdock_machine_socket_path(h)) =>
+        {
+            Some(StartCommand {
+                label: "fdock machine",
+                program: FDOCK_PROGRAM,
+                args: &["machine", "start"],
+            })
+        }
         _ => None,
     }
 }
 
-fn current_os() -> Option<Os> {
+pub(crate) fn current_os() -> Option<Os> {
     if cfg!(target_os = "linux") {
         Some(Os::Linux)
     } else if cfg!(target_os = "macos") {
@@ -228,6 +241,17 @@ mod tests {
             cmd(Os::MacOs, "/var/run/docker.sock"),
             Some("/usr/bin/open")
         );
+        let fdock = start_command_for(
+            Os::MacOs,
+            Path::new("/home/u/.fdock/docker.sock"),
+            Some(Path::new("/home/u")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (fdock.program, fdock.args),
+            ("/usr/local/bin/fdock", &["machine", "start"][..])
+        );
     }
 
     #[test]
@@ -238,6 +262,9 @@ mod tests {
         // Desktop's Linux socket path means nothing on macOS, and vice versa.
         assert_eq!(cmd(Os::MacOs, "/home/u/.docker/desktop/docker.sock"), None);
         assert_eq!(cmd(Os::Linux, "/home/u/.docker/run/docker.sock"), None);
+        // fdock on Linux runs as a foreground root service, not one this app starts.
+        assert_eq!(cmd(Os::Linux, "/var/run/fdock.sock"), None);
+        assert_eq!(cmd(Os::Linux, "/home/u/.fdock/docker.sock"), None);
     }
 
     #[test]
