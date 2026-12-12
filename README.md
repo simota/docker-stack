@@ -152,9 +152,9 @@ The first match wins:
 
 SSH contexts are not supported.
 
-The Settings list also offers `fdock (local)`, the Engine API socket of [fdock](https://github.com/simota/fast-docker), on macOS (socket `~/.fdock/docker.sock`) and Linux (`/var/run/fdock.sock`), whether or not fdock is installed or running. It is never picked on its own; pin it in Settings.
+The Settings list also offers `fast-docker (local)`, the Engine API socket of [fast-docker](https://github.com/simota/fast-docker), on macOS (socket `~/.fast-docker/docker.sock`) and Linux (`/var/run/fast-docker.sock`), whether or not fast-docker is installed or running. It is never picked on its own; pin it in Settings.
 
-If the local daemon is not running at launch, the app starts it: on macOS it opens Docker Desktop; on Linux it runs `systemctl` (through `pkexec` for the system Docker) to start `docker.service` or `docker-desktop.service`. For `fdock (local)` on macOS it runs `/usr/local/bin/fdock machine start`; fdock on Linux is not started by the app. When the socket location does not say how to start the daemon (colima, for example), it leaves it alone. The "cannot reach" banner also has a button to start it by hand.
+If the local daemon is not running at launch, the app starts it: on macOS it opens Docker Desktop; on Linux it runs `systemctl` (through `pkexec` for the system Docker) to start `docker.service` or `docker-desktop.service`. For `fast-docker (local)` on macOS it runs `/usr/local/bin/fast-docker machine start`; fast-docker on Linux is not started by the app. When the socket location does not say how to start the daemon (colima, for example), it leaves it alone. The "cannot reach" banner also has a button to start it by hand.
 
 ### Settings file
 

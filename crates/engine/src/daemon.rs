@@ -19,9 +19,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(120);
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
 const READY_POLL: Duration = Duration::from_secs(1);
 
-/// Where fdock's `make install` puts the binary with its default `PREFIX`.
+/// Where fast-docker's `make install` puts the binary with its default `PREFIX`.
 /// An app started from Finder does not inherit the shell's `PATH`.
-const FDOCK_PROGRAM: &str = "/usr/local/bin/fdock";
+const FAST_DOCKER_PROGRAM: &str = "/usr/local/bin/fast-docker";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Os {
@@ -75,11 +75,12 @@ pub(crate) fn start_command_for(
             args: &["-a", "Docker"],
         }),
         Os::MacOs
-            if home.is_some_and(|h| socket == crate::target::fdock_machine_socket_path(h)) =>
+            if home
+                .is_some_and(|h| socket == crate::target::fast_docker_machine_socket_path(h)) =>
         {
             Some(StartCommand {
-                label: "fdock machine",
-                program: FDOCK_PROGRAM,
+                label: "fast-docker machine",
+                program: FAST_DOCKER_PROGRAM,
                 args: &["machine", "start"],
             })
         }
@@ -241,16 +242,16 @@ mod tests {
             cmd(Os::MacOs, "/var/run/docker.sock"),
             Some("/usr/bin/open")
         );
-        let fdock = start_command_for(
+        let fast_docker = start_command_for(
             Os::MacOs,
-            Path::new("/home/u/.fdock/docker.sock"),
+            Path::new("/home/u/.fast-docker/docker.sock"),
             Some(Path::new("/home/u")),
             None,
         )
         .unwrap();
         assert_eq!(
-            (fdock.program, fdock.args),
-            ("/usr/local/bin/fdock", &["machine", "start"][..])
+            (fast_docker.program, fast_docker.args),
+            ("/usr/local/bin/fast-docker", &["machine", "start"][..])
         );
     }
 
@@ -262,9 +263,9 @@ mod tests {
         // Desktop's Linux socket path means nothing on macOS, and vice versa.
         assert_eq!(cmd(Os::MacOs, "/home/u/.docker/desktop/docker.sock"), None);
         assert_eq!(cmd(Os::Linux, "/home/u/.docker/run/docker.sock"), None);
-        // fdock on Linux runs as a foreground root service, not one this app starts.
-        assert_eq!(cmd(Os::Linux, "/var/run/fdock.sock"), None);
-        assert_eq!(cmd(Os::Linux, "/home/u/.fdock/docker.sock"), None);
+        // fast-docker on Linux runs as a foreground root service, not one this app starts.
+        assert_eq!(cmd(Os::Linux, "/var/run/fast-docker.sock"), None);
+        assert_eq!(cmd(Os::Linux, "/home/u/.fast-docker/docker.sock"), None);
     }
 
     #[test]

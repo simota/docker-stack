@@ -1,5 +1,5 @@
 //! Where to connect: `DOCKER_HOST`, the current Docker context, the rootless
-//! socket, then `/var/run/docker.sock`. fdock is listed, never picked by default.
+//! socket, then `/var/run/docker.sock`. fast-docker is listed, never picked by default.
 //! Docker's own config is only read.
 
 use std::path::{Path, PathBuf};
@@ -108,7 +108,7 @@ pub(crate) struct TargetEnv<'a> {
     pub config_dir: Option<&'a Path>,
     pub xdg_runtime_dir: Option<&'a Path>,
     pub system_socket: &'a Path,
-    pub fdock_socket: Option<&'a Path>,
+    pub fast_docker_socket: Option<&'a Path>,
 }
 
 fn env_docker_config_dir() -> Option<PathBuf> {
@@ -215,36 +215,36 @@ fn rootless_socket_in(xdg_runtime_dir: Option<&Path>) -> Option<String> {
     p.exists().then(|| format!("unix://{}", p.display()))
 }
 
-/// The fdock entry, on the systems fdock runs on. Never current: the CLI does not know it.
-fn fdock_entry(env: &TargetEnv<'_>) -> Option<ContextEntry> {
+/// The fast-docker entry, on the systems fast-docker runs on. Never current: the CLI does not know it.
+fn fast_docker_entry(env: &TargetEnv<'_>) -> Option<ContextEntry> {
     Some(ContextEntry {
-        name: FDOCK_CONTEXT.into(),
-        host: format!("unix://{}", env.fdock_socket?.display()),
+        name: FAST_DOCKER_CONTEXT.into(),
+        host: format!("unix://{}", env.fast_docker_socket?.display()),
         current: false,
         supported: true,
         tls: None,
     })
 }
 
-/// The context this crate adds for fdock's Engine API socket.
+/// The context this crate adds for fast-docker's Engine API socket.
 /// The docker CLI does not know it: it is listed and found only here.
-pub const FDOCK_CONTEXT: &str = "fdock (local)";
+pub const FAST_DOCKER_CONTEXT: &str = "fast-docker (local)";
 
-/// The default `--socket` of `fdock system service` on Linux.
-pub(crate) const FDOCK_SYSTEM_SOCKET_PATH: &str = "/var/run/fdock.sock";
+/// The default `--socket` of `fast-docker system service` on Linux.
+pub(crate) const FAST_DOCKER_SYSTEM_SOCKET_PATH: &str = "/var/run/fast-docker.sock";
 
-/// The socket `fdock machine start` serves on macOS.
-pub(crate) fn fdock_machine_socket_path(home: &Path) -> PathBuf {
-    home.join(".fdock/docker.sock")
+/// The socket `fast-docker machine start` serves on macOS.
+pub(crate) fn fast_docker_machine_socket_path(home: &Path) -> PathBuf {
+    home.join(".fast-docker/docker.sock")
 }
 
-/// Where fdock serves the Engine API on `os`: the machine's socket on macOS, the
-/// default `system service` socket on Linux. Listed whether or not fdock is running,
-/// so it can be picked in Settings before fdock is set up.
-pub(crate) fn fdock_socket_for(os: Os, home: Option<&Path>) -> Option<PathBuf> {
+/// Where fast-docker serves the Engine API on `os`: the machine's socket on macOS, the
+/// default `system service` socket on Linux. Listed whether or not fast-docker is running,
+/// so it can be picked in Settings before fast-docker is set up.
+pub(crate) fn fast_docker_socket_for(os: Os, home: Option<&Path>) -> Option<PathBuf> {
     match os {
-        Os::MacOs => home.map(fdock_machine_socket_path),
-        Os::Linux => Some(PathBuf::from(FDOCK_SYSTEM_SOCKET_PATH)),
+        Os::MacOs => home.map(fast_docker_machine_socket_path),
+        Os::Linux => Some(PathBuf::from(FAST_DOCKER_SYSTEM_SOCKET_PATH)),
     }
 }
 
@@ -304,7 +304,7 @@ pub(crate) fn list_contexts_with(env: &TargetEnv<'_>) -> Vec<ContextEntry> {
     let current = current_context(env);
     let mut out = vec![default_entry(env, &current)];
     out.extend(rootless_entry(env));
-    out.extend(fdock_entry(env));
+    out.extend(fast_docker_entry(env));
     let Some(dir) = env.config_dir else {
         return out;
     };
@@ -338,8 +338,8 @@ pub(crate) fn find_context_with(env: &TargetEnv<'_>, name: &str) -> Option<Conte
     if name == ROOTLESS_CONTEXT {
         return rootless_entry(env);
     }
-    if name == FDOCK_CONTEXT {
-        return fdock_entry(env);
+    if name == FAST_DOCKER_CONTEXT {
+        return fast_docker_entry(env);
     }
     let dir = env.config_dir?;
     let (host, tls) = context_meta(dir, name)?;
@@ -362,8 +362,8 @@ fn with_process_env<R>(f: impl FnOnce(&TargetEnv<'_>) -> R) -> R {
     let config_dir = env_docker_config_dir();
     let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let fdock_socket =
-        crate::daemon::current_os().and_then(|os| fdock_socket_for(os, home.as_deref()));
+    let fast_docker_socket =
+        crate::daemon::current_os().and_then(|os| fast_docker_socket_for(os, home.as_deref()));
     let env = TargetEnv {
         docker_host: docker_host.as_deref(),
         docker_context: docker_context.as_deref(),
@@ -372,7 +372,7 @@ fn with_process_env<R>(f: impl FnOnce(&TargetEnv<'_>) -> R) -> R {
         config_dir: config_dir.as_deref(),
         xdg_runtime_dir: xdg_runtime_dir.as_deref(),
         system_socket: Path::new(SYSTEM_SOCKET_PATH),
-        fdock_socket: fdock_socket.as_deref(),
+        fast_docker_socket: fast_docker_socket.as_deref(),
     };
     f(&env)
 }
@@ -453,7 +453,7 @@ mod tests {
             config_dir: Some(&tmp),
             xdg_runtime_dir: None,
             system_socket: Path::new("/nonexistent/docker.sock"),
-            fdock_socket: None,
+            fast_docker_socket: None,
         };
         let resolved = resolve_default_target_with(&env);
         assert_eq!(resolved.context.as_deref(), Some("secure"));
@@ -499,7 +499,7 @@ mod tests {
             config_dir: Some(&tmp),
             xdg_runtime_dir: Some(&xdg),
             system_socket: &missing_sys,
-            fdock_socket: None,
+            fast_docker_socket: None,
         };
         let t = resolve_default_target_with(&by_host);
         assert_eq!(t.source, "DOCKER_HOST");
@@ -534,8 +534,8 @@ mod tests {
     }
 
     #[test]
-    fn fdock_is_listed_and_found_but_never_the_default() {
-        let fdock = Path::new("/home/u/.fdock/docker.sock");
+    fn fast_docker_is_listed_and_found_but_never_the_default() {
+        let fast_docker = Path::new("/home/u/.fast-docker/docker.sock");
         let env = TargetEnv {
             docker_host: None,
             docker_context: None,
@@ -544,42 +544,42 @@ mod tests {
             config_dir: None,
             xdg_runtime_dir: None,
             system_socket: Path::new("/nonexistent/docker.sock"),
-            fdock_socket: Some(fdock),
+            fast_docker_socket: Some(fast_docker),
         };
         let entry = list_contexts_with(&env)
             .into_iter()
-            .find(|c| c.name == FDOCK_CONTEXT)
+            .find(|c| c.name == FAST_DOCKER_CONTEXT)
             .unwrap();
-        assert_eq!(entry.host, "unix:///home/u/.fdock/docker.sock");
+        assert_eq!(entry.host, "unix:///home/u/.fast-docker/docker.sock");
         assert!(!entry.current && entry.supported);
-        assert_eq!(find_context_with(&env, FDOCK_CONTEXT), Some(entry));
+        assert_eq!(find_context_with(&env, FAST_DOCKER_CONTEXT), Some(entry));
         assert_eq!(
             resolve_default_target_with(&env).context.as_deref(),
             Some("default")
         );
 
         let without = TargetEnv {
-            fdock_socket: None,
+            fast_docker_socket: None,
             ..env
         };
         assert!(
             list_contexts_with(&without)
                 .iter()
-                .all(|c| c.name != FDOCK_CONTEXT)
+                .all(|c| c.name != FAST_DOCKER_CONTEXT)
         );
-        assert_eq!(find_context_with(&without, FDOCK_CONTEXT), None);
+        assert_eq!(find_context_with(&without, FAST_DOCKER_CONTEXT), None);
     }
 
     #[test]
-    fn fdock_is_offered_before_it_is_set_up() {
+    fn fast_docker_is_offered_before_it_is_set_up() {
         assert_eq!(
-            fdock_socket_for(Os::MacOs, Some(Path::new("/nonexistent/home"))),
-            Some(PathBuf::from("/nonexistent/home/.fdock/docker.sock"))
+            fast_docker_socket_for(Os::MacOs, Some(Path::new("/nonexistent/home"))),
+            Some(PathBuf::from("/nonexistent/home/.fast-docker/docker.sock"))
         );
-        assert_eq!(fdock_socket_for(Os::MacOs, None), None);
+        assert_eq!(fast_docker_socket_for(Os::MacOs, None), None);
         assert_eq!(
-            fdock_socket_for(Os::Linux, None),
-            Some(PathBuf::from("/var/run/fdock.sock"))
+            fast_docker_socket_for(Os::Linux, None),
+            Some(PathBuf::from("/var/run/fast-docker.sock"))
         );
     }
 
@@ -639,7 +639,7 @@ mod tests {
             config_dir: Some(&tmp),
             xdg_runtime_dir: None,
             system_socket: Path::new("/nonexistent/docker.sock"),
-            fdock_socket: None,
+            fast_docker_socket: None,
         };
 
         // Positive control: full enumeration reads all 30 meta.json files.
