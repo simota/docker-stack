@@ -100,8 +100,11 @@ pub fn run(backend: Backend, events: Receiver<UiEvent>) {
         ..AppOptions::new("Docker Stack")
     };
     let screen_backend = backend.clone();
-    let app = App::new(options, move |_| {
-        Box::new(DockerScreen::new(screen_backend, events))
+    let app = App::new(options, move |_setup| {
+        let screen = DockerScreen::new(screen_backend, events);
+        #[cfg(target_os = "macos")]
+        let screen = screen.with_frame_queue(_setup.queue.clone());
+        Box::new(screen)
     });
     backend.set_waker(app.waker());
     app.run().expect("failed to run the event loop");
@@ -588,7 +591,30 @@ impl Ctx<'_> {
     }
 }
 
+// noa-gpui-platform 0.3.1 requests an immediate redraw when Metal reports an
+// occluded surface. Without a presentation there is no vsync to pace retries.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct FrameRetry {
+    queue: Option<noa_gpui_platform::wgpu::Queue>,
+    attempted: std::cell::Cell<Option<Instant>>,
+}
+
+#[cfg(target_os = "macos")]
+impl FrameRetry {
+    fn remaining(&self, now: Instant) -> std::time::Duration {
+        const INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+        self.attempted
+            .get()
+            .map_or(std::time::Duration::ZERO, |last| {
+                INTERVAL.saturating_sub(now.duration_since(last))
+            })
+    }
+}
+
 pub struct DockerScreen {
+    #[cfg(target_os = "macos")]
+    frame_retry: FrameRetry,
     tree: UiTree,
     backend: Backend,
     events: Receiver<UiEvent>,
@@ -619,6 +645,12 @@ pub struct DockerScreen {
 }
 
 impl DockerScreen {
+    #[cfg(target_os = "macos")]
+    fn with_frame_queue(mut self, queue: noa_gpui_platform::wgpu::Queue) -> Self {
+        self.frame_retry.queue = Some(queue);
+        self
+    }
+
     fn new(backend: Backend, events: Receiver<UiEvent>) -> Self {
         let config = commands::get_config(&backend);
         let system_locale = sys_locale::get_locale();
@@ -852,6 +884,8 @@ impl DockerScreen {
             contexts: Vec::new(),
             starting_since: None,
             tray_changed: true,
+            #[cfg(target_os = "macos")]
+            frame_retry: FrameRetry::default(),
             quit: false,
             main_window: None,
         };
@@ -1488,6 +1522,24 @@ fn set_hidden(tree: &mut UiTree, id: WidgetId, hidden: bool) {
 }
 
 impl Screen for DockerScreen {
+    #[cfg(target_os = "macos")]
+    fn display_list(&self) -> &noa_gpui_platform::noa_gpui_scene::DisplayList {
+        // Headless rendering has no presentation callback.
+        if self.frame_retry.queue.is_some() {
+            let delay = self.frame_retry.remaining(Instant::now());
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            self.frame_retry.attempted.set(Some(Instant::now()));
+        }
+        self.tree.display_list()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn frame_presented(&mut self, _report: &noa_gpui_platform::FrameReport<'_>) {
+        self.frame_retry.attempted.set(None);
+    }
+
     fn tree(&self) -> &UiTree {
         &self.tree
     }
@@ -1628,6 +1680,15 @@ impl Screen for DockerScreen {
 
     fn prepare(&mut self, viewport: Viewport, text: &mut TextStore) -> bool {
         let prepared = self.tree.prepare(viewport, text).is_some();
+        #[cfg(target_os = "macos")]
+        if prepared
+            && self.frame_retry.attempted.get().is_some()
+            && let Some(queue) = &self.frame_retry.queue
+        {
+            // The renderer queues uploads before surface acquisition. Flush the
+            // previous frame's writes before adding more while occluded.
+            queue.submit([]);
+        }
         // The exec terminal follows its widget's size once it is laid out.
         self.view.sync_terminal_size(&mut self.tree, &self.backend);
         prepared
@@ -1817,6 +1878,23 @@ mod screenshots {
                 build_cache: 6e9,
             }),
         };
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_unpresented_frames_need_retry_pacing() {
+        use std::time::Duration;
+        let retry = FrameRetry::default();
+        let now = Instant::now();
+        assert!(retry.remaining(now).is_zero());
+        retry.attempted.set(Some(now));
+        assert_eq!(
+            retry.remaining(now + Duration::from_millis(6)),
+            Duration::from_millis(10)
+        );
+        assert!(retry.remaining(now + Duration::from_millis(20)).is_zero());
+        retry.attempted.set(None);
+        assert!(retry.remaining(now).is_zero());
     }
 
     #[tokio::test]

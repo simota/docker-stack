@@ -118,22 +118,9 @@ where
 }
 
 fn interval_ticks(period: Duration) -> impl Stream<Item = ()> + Unpin {
-    Box::pin(futures::stream::unfold(
-        None,
-        move |state: Option<tokio::time::Interval>| async move {
-            let mut tick = match state {
-                Some(t) => t,
-                None => {
-                    let mut t = tokio::time::interval(period);
-                    t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                    t.tick().await;
-                    t
-                }
-            };
-            tick.tick().await;
-            Some(((), Some(tick)))
-        },
-    ))
+    let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    futures::stream::poll_fn(move |cx| timer.poll_tick(cx).map(|_| Some(())))
 }
 
 async fn pump_logs<S, T, F>(mut rx: S, mut ticks: T, flow: Arc<FlowControl>, mut send: F)
@@ -178,24 +165,11 @@ where
                     return;
                 }
             },
-            t = ticks.next() => {
+            t = ticks.next(), if !batch.chunks.is_empty() && !tick_due => {
                 if t.is_none() {
                     return;
                 }
-                if !batch.chunks.is_empty() {
-                    if flow.can_send() {
-                        let bytes = batch.bytes;
-                        let out = batch.take(None);
-                        flow.acquire_one();
-                        tick_due = false;
-                        tracing::trace!(bytes, "flushed log batch");
-                        if !send(out) {
-                            return;
-                        }
-                    } else {
-                        tick_due = true;
-                    }
-                }
+                tick_due = true;
             }
             _ = &mut notified, if !window_open => {}
         }
@@ -269,20 +243,11 @@ where
                     return;
                 }
             },
-            t = ticks.next() => {
+            t = ticks.next(), if !pending.is_empty() && !tick_due => {
                 if t.is_none() {
                     return;
                 }
-                if !pending.is_empty() {
-                    if flow.can_send() {
-                        tick_due = false;
-                        if !flush_one(&mut pending, &flow, &mut send) {
-                            return;
-                        }
-                    } else {
-                        tick_due = true;
-                    }
-                }
+                tick_due = true;
             }
             _ = &mut notified, if !window_open => {}
         }
@@ -475,6 +440,42 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn silent_streams_only_poll_the_timer_with_buffered_output() {
+        let (mut logs, rx) = futures::channel::mpsc::unbounded();
+        let (mut exec, output) = futures::channel::mpsc::unbounded();
+        let ticks = || {
+            futures::stream::iter([()]).chain(futures::stream::poll_fn(|_| {
+                panic!("polled the timer after flushing")
+            }))
+        };
+        let mut batches = Vec::new();
+        let mut frames = Vec::new();
+        {
+            let logs_task = pump_logs(rx, ticks(), Arc::default(), |b| {
+                batches.push(b);
+                true
+            });
+            let exec_task = pump_exec(output, ticks(), Arc::default(), |f| {
+                frames.push(f);
+                true
+            });
+            tokio::pin!(logs_task, exec_task);
+            assert!(futures::poll!(&mut logs_task).is_pending());
+            assert!(futures::poll!(&mut exec_task).is_pending());
+            logs.start_send(Ok(engine::LogChunk {
+                stream: engine::LogStream::Stdout,
+                text: "ready".into(),
+            }))
+            .unwrap();
+            exec.start_send(vec![1]).unwrap();
+            assert!(futures::poll!(&mut logs_task).is_pending());
+            assert!(futures::poll!(&mut exec_task).is_pending());
+        }
+        assert_eq!(batches[0].chunks[0].text, "ready");
+        assert!(matches!(&frames[0], ExecOutput::Data { base64 } if base64 == "AQ=="));
+    }
 
     #[test]
     fn batch_merges_consecutive_chunks_per_stream() {

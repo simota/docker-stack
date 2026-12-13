@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -186,7 +187,7 @@ impl GridRow {
 /// The table's data. The key is served as one more (hidden) column, so the table can
 /// keep the selection on rows with the same key when the data is replaced.
 struct GridData {
-    rows: Vec<GridRow>,
+    rows: Rc<Vec<GridRow>>,
     key_column: usize,
 }
 
@@ -274,7 +275,7 @@ impl TableData for GridData {
 struct Grid {
     id: WidgetId,
     columns: usize,
-    rows: Vec<GridRow>,
+    rows: Rc<Vec<GridRow>>,
     selected: Option<String>,
 }
 
@@ -283,7 +284,7 @@ impl Grid {
     fn new(tree: &mut UiTree, parent: WidgetId, columns: Vec<TableColumn>) -> Self {
         let count = columns.len();
         let data = GridData {
-            rows: Vec::new(),
+            rows: Rc::default(),
             key_column: count,
         };
         let id = tree.insert(
@@ -310,13 +311,13 @@ impl Grid {
         Self {
             id,
             columns: count,
-            rows: Vec::new(),
+            rows: Rc::default(),
             selected: None,
         }
     }
 
     fn set_rows(&mut self, tree: &mut UiTree, rows: Vec<GridRow>) {
-        if rows == self.rows {
+        if rows == *self.rows {
             return;
         }
         if self
@@ -326,7 +327,7 @@ impl Grid {
         {
             self.selected = None;
         }
-        self.rows = rows;
+        self.rows = Rc::new(rows);
         let data = GridData {
             rows: self.rows.clone(),
             key_column: self.columns,
