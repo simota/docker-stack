@@ -931,8 +931,30 @@ impl DockerScreen {
         self.refresh(text);
     }
 
+    fn refresh_meters(&mut self) {
+        let meters = model::meters(&self.snap.usage, self.t());
+        for (m, ids) in meters.iter().zip(&self.deck.meters) {
+            for (id, text) in [
+                (ids.name, m.label.to_owned()),
+                (ids.percent, m.percent.clone()),
+                (ids.amount, m.amount.clone()),
+            ] {
+                self.tree.update::<Label, _>(id, |l, cx| {
+                    if l.text() != text {
+                        l.set_text(cx, text);
+                    }
+                });
+            }
+            let fraction = m.fraction.unwrap_or(0.0);
+            self.tree.update::<Container, _>(ids.fill, |c, cx| {
+                c.set_style(cx, meter_fill_style(fraction))
+            });
+        }
+    }
+
     /// Brings every widget in line with the snapshot and settings.
     fn refresh(&mut self, text: &mut TextStore) {
+        self.refresh_meters();
         let t = self.t();
         let snap = &self.snap;
         let counts = [
@@ -972,24 +994,6 @@ impl DockerScreen {
             };
             self.tree
                 .update::<Container, _>(cell, |c, cx| c.set_background(cx, Some(color.into())));
-        }
-        let meters = model::meters(&snap.usage, t);
-        for (m, ids) in meters.iter().zip(&self.deck.meters) {
-            for (id, text) in [
-                (ids.name, m.label.to_owned()),
-                (ids.percent, m.percent.clone()),
-                (ids.amount, m.amount.clone()),
-            ] {
-                self.tree.update::<Label, _>(id, |l, cx| {
-                    if l.text() != text {
-                        l.set_text(cx, text);
-                    }
-                });
-            }
-            let fraction = m.fraction.unwrap_or(0.0);
-            self.tree.update::<Container, _>(ids.fill, |c, cx| {
-                c.set_style(cx, meter_fill_style(fraction))
-            });
         }
         // Fixed labels follow a language change.
         let prune_pending = snap.pending.contains(&OpKey::Prune);
@@ -1403,13 +1407,19 @@ impl DockerScreen {
 
     fn drain_events(&mut self, text: &mut TextStore) {
         let mut dirty = false;
+        let mut meters_dirty = false;
         while let Ok(event) = self.events.try_recv() {
             match event {
                 UiEvent::State(patch) => {
                     let containers = patch.containers.is_some();
+                    // Images also refresh relative creation times on each tick.
+                    if self.page == Page::Containers && model::meters_only(&self.snap, &patch) {
+                        meters_dirty = true;
+                    } else {
+                        dirty = true;
+                    }
                     model::apply_patch(&mut self.snap, *patch);
                     self.tray_changed |= containers;
-                    dirty = true;
                 }
                 UiEvent::Notice(n) => {
                     let text = model::notice_text(&n, self.t());
@@ -1465,6 +1475,8 @@ impl DockerScreen {
         }
         if dirty {
             self.refresh(text);
+        } else if meters_dirty {
+            self.refresh_meters();
         }
     }
 }
@@ -1805,6 +1817,63 @@ mod screenshots {
                 build_cache: 6e9,
             }),
         };
+    }
+
+    #[tokio::test]
+    async fn meter_ticks_preserve_full_updates_in_the_same_batch() {
+        let target = engine::ConnectTarget {
+            host: "unix:///var/run/docker.sock".into(),
+            source: "sample".into(),
+            context: None,
+            tls: None,
+        };
+        let (backend, events) =
+            Backend::new(AppState::new(target), ConfigStore::new(Config::default()));
+        let mut screen = DockerScreen::new(backend, events);
+        sample(&mut screen.snap);
+        let mut text = TextStore::new(FontOptions::default());
+        screen.show_page(Page::Containers, &mut text);
+        let s = &screen.snap;
+        let mut tick = crate::dto::StatePatch {
+            revision: s.revision + 1,
+            conn: s.conn.clone(),
+            target: s.target.clone(),
+            daemon: s.daemon.clone(),
+            compose_available: s.compose_available,
+            containers: None,
+            images: None,
+            volumes: None,
+            networks: None,
+            pending: None,
+            pulls: None,
+            compose_runs: None,
+            usage: Some(SystemUsage {
+                cpu_used_cores: Some(1.5),
+                ..s.usage
+            }),
+        };
+        assert!(model::meters_only(s, &tick));
+        let mut other = tick.clone();
+        other.compose_available = None;
+        assert!(!model::meters_only(s, &other));
+        other = tick.clone();
+        other.usage.as_mut().unwrap().disk_breakdown = None;
+        assert!(!model::meters_only(s, &other));
+        screen.backend.send(UiEvent::State(Box::new(tick.clone())));
+        screen.drain_events(&mut text);
+        let percent = screen.deck.meters[0].percent;
+        assert_eq!(screen.tree.get::<Label>(percent).unwrap().text(), "18.8%");
+
+        let mut clear = tick.clone();
+        clear.revision += 1;
+        clear.containers = Some(vec![]);
+        assert!(!model::meters_only(&screen.snap, &clear));
+        tick.revision += 2;
+        screen.backend.send(UiEvent::State(Box::new(clear)));
+        screen.backend.send(UiEvent::State(Box::new(tick)));
+        screen.drain_events(&mut text);
+        let nav = screen.deck.nav[0];
+        assert_eq!(screen.tree.get::<Button>(nav).unwrap().detail_text(), "0");
     }
 
     /// Draws every page with sample data to `target/screenshots/` for a look at the UI

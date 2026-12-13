@@ -91,6 +91,22 @@ pub fn emblem_slots(containers: &[Container]) -> [Slot; 6] {
     slots
 }
 
+pub fn meters_only(s: &Snapshot, p: &StatePatch) -> bool {
+    p.usage
+        .is_some_and(|u| u.disk_breakdown == s.usage.disk_breakdown)
+        && p.conn == s.conn
+        && p.target == s.target
+        && p.daemon == s.daemon
+        && p.compose_available == s.compose_available
+        && p.containers.is_none()
+        && p.images.is_none()
+        && p.volumes.is_none()
+        && p.networks.is_none()
+        && p.pending.is_none()
+        && p.pulls.is_none()
+        && p.compose_runs.is_none()
+}
+
 /// Applies a delta patch; stale revisions are ignored.
 pub fn apply_patch(s: &mut Snapshot, p: StatePatch) {
     if p.revision <= s.revision {
