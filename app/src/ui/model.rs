@@ -174,9 +174,9 @@ fn matches(c: &Container, needle: &str) -> bool {
         || c.name.to_lowercase().contains(needle)
         || c.image.to_lowercase().contains(needle)
         || c.id.starts_with(needle)
-        || c.compose
-            .as_ref()
-            .is_some_and(|l| l.project.to_lowercase().contains(needle))
+        || c.compose.as_ref().is_some_and(|l| {
+            l.project.to_lowercase().contains(needle) || l.service.to_lowercase().contains(needle)
+        })
 }
 
 /// Standalone containers come first, then the stacks, each sorted by name (the table
@@ -921,7 +921,10 @@ pub fn update_notice(update: &ContainerUpdate, t: Tr) -> (NoticeKind, String) {
 pub fn notice_text(notice: &Notice, t: Tr) -> String {
     match notice {
         Notice::Failed { op, error } => t.op_failed(op, error),
-        Notice::RunStarted { label, id } => t.run_started(label, id),
+        Notice::RunStarted { label, id, .. } => t.run_started(label, id),
+        Notice::RunUncertain(_) => t.run_uncertain().into(),
+        Notice::VolumeCreated(name) => t.volume_created(name),
+        Notice::NetworkCreated(name) => t.network_created(name),
         Notice::DaemonStarted(label) => t.daemon_started(label),
         Notice::Pulled(reference) => t.pulled(reference),
         Notice::PullFailed { reference, error } => t.pull_failed(reference, error),
@@ -1281,6 +1284,17 @@ mod tests {
         v[1].state = ContainerState::Exited;
         let rows = build_rows(&v, "", false, &BTreeSet::new());
         assert_eq!(names(&v, &rows), ["zeta"]);
+    }
+
+    #[test]
+    fn search_finds_compose_services_with_custom_container_names() {
+        let v = [c(
+            "custom",
+            ContainerState::Running,
+            Some(("shop", "worker")),
+        )];
+        let rows = build_rows(&v, " WORKER ", false, &BTreeSet::new());
+        assert_eq!(names(&v, &rows), ["[shop 1/1]", "  custom"]);
     }
 
     #[test]

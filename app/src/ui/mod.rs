@@ -13,7 +13,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
-use noa_gpui_platform::noa_gpui_core::style::{AlignItems, FlexDirection, Rect, Size, length};
+use noa_gpui_platform::noa_gpui_core::style::{
+    AlignItems, FlexDirection, FlexWrap, Rect, Size, auto, length, percent,
+};
 use noa_gpui_platform::noa_gpui_core::theme::{MARK_CONTRAST, readable};
 use noa_gpui_platform::noa_gpui_core::widgets::{
     Alert, AlertResponse, Button, ButtonClicked, CheckState, Checkbox, CheckboxChanged, Container,
@@ -550,10 +552,11 @@ impl Ctx<'_> {
     pub fn confirm(&mut self, title: &str, body: &str, ok: &str, act: Act) {
         let alert = Alert::new(title)
             .informative_text(body)
-            .button(ok)
             .button(self.t.cancel())
+            .button(ok)
+            .cancel_button(0)
             .open(self.tree);
-        self.alerts.insert(alert, vec![Some(act), None]);
+        self.alerts.insert(alert, vec![None, Some(act)]);
     }
 
     /// Asks which of `choices` (button title, what it does) to run; Cancel comes last.
@@ -564,7 +567,10 @@ impl Ctx<'_> {
             alert = alert.button(label.as_str());
             acts.push(Some(act));
         }
-        let alert = alert.button(self.t.cancel()).open(self.tree);
+        let alert = alert
+            .button(self.t.cancel())
+            .cancel_button(acts.len())
+            .open(self.tree);
         acts.push(None);
         self.alerts.insert(alert, acts);
     }
@@ -585,9 +591,7 @@ impl Ctx<'_> {
     }
 
     pub fn show(&mut self, id: WidgetId, shown: bool) {
-        if self.tree.is_hidden(id) == shown {
-            self.tree.set_hidden(id, !shown);
-        }
+        self.tree.set_hidden(id, !shown);
     }
 }
 
@@ -680,21 +684,19 @@ impl DockerScreen {
         }
 
         // ---- command deck ----
-        // Two rows: brand, navigation and meters; then the connection at the far end.
         let deck_box = tree.insert(
             Some(root),
             Container::new(Style {
                 flex_direction: FlexDirection::Column,
-                gap: widgets::spacing(tokens::SPACE_HALF),
+                gap: widgets::spacing(tokens::SPACE_2),
                 padding: widgets::padding_xy(tokens::SPACE_5, tokens::SPACE_2),
                 flex_shrink: 0.0,
                 ..Default::default()
             })
             .background(Role::SurfaceAlt),
         );
-        let deck = tree.insert(Some(deck_box), widgets::row(tokens::SPACE_4));
-        let deck_end = tree.insert(Some(deck_box), widgets::row(tokens::SPACE_3));
-        tree.insert(Some(deck_end), widgets::spacer());
+        let deck = tree.insert(Some(deck_box), widgets::wrap_row(tokens::SPACE_2));
+        let status = tree.insert(Some(deck_box), widgets::wrap_row(tokens::SPACE_4));
         tree.insert(Some(root), widgets::rule(tokens::RULE_STRONG, Role::Accent));
         let icons = icons::icons();
         let brand = tree.insert(Some(deck), widgets::row(tokens::SPACE_3));
@@ -705,13 +707,12 @@ impl DockerScreen {
                 .font_size(tokens::TEXT_MD)
                 .weight(tokens::WEIGHT_STRONG),
         );
-        let nav_row = tree.insert(Some(deck), widgets::row(tokens::SPACE_1));
         let nav = ['1', '2', '3', '4', ',']
             .into_iter()
             .enumerate()
             .map(|(i, key)| {
                 tree.insert(
-                    Some(nav_row),
+                    Some(deck),
                     Button::new("")
                         .detail_font_family(widgets::MONO)
                         .icon(icons.nav[i].clone())
@@ -720,11 +721,87 @@ impl DockerScreen {
                 )
             })
             .collect();
-        tree.insert(Some(deck), widgets::vrule(tokens::RULE, Role::Separator));
+        tree.insert(Some(deck), widgets::spacer());
+        let storage = tree.insert(Some(deck), widgets::row(tokens::SPACE_2));
+        let disk = tree.insert(
+            Some(storage),
+            Button::new(t.disk_short())
+                .style(noa_gpui_platform::noa_gpui_core::widgets::ButtonStyle::Recessed)
+                .control_size(noa_gpui_platform::noa_gpui_core::widgets::ControlSize::Small),
+        );
+        let cleanup = tree.insert(
+            Some(storage),
+            Button::new(t.cleanup_open())
+                .style(noa_gpui_platform::noa_gpui_core::widgets::ButtonStyle::Recessed)
+                .control_size(noa_gpui_platform::noa_gpui_core::widgets::ControlSize::Small),
+        );
+        let conn = tree.insert(
+            Some(status),
+            Pressable::new(Style {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                gap: widgets::spacing(tokens::SPACE_3),
+                padding: widgets::padding_xy(tokens::SPACE_3, tokens::SPACE_1),
+                max_size: Size {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                ..Default::default()
+            })
+            .label(t.context_title())
+            .tooltip(t.context_title()),
+        );
+        let conn_dot = tree.insert(
+            Some(conn),
+            Container::new(Style {
+                size: Size {
+                    width: length(tokens::DOT),
+                    height: length(tokens::DOT),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            })
+            .radius(tokens::DOT / 2.0)
+            .background(Role::Muted),
+        );
+        let conn_text = tree.insert(Some(conn), widgets::column(tokens::SPACE_HALF));
+        let conn_title = tree.insert(
+            Some(conn_text),
+            Label::new("")
+                .font_size(tokens::TEXT_SM)
+                .wrap(true)
+                .weight(tokens::WEIGHT_STRONG),
+        );
+        let conn_host = tree.insert(
+            Some(conn_text),
+            Label::new("")
+                .font_size(tokens::TEXT_XS)
+                .wrap(true)
+                .color(Role::Muted)
+                .font_family(widgets::MONO),
+        );
+        tree.insert(
+            Some(conn),
+            SvgIcon::new(icons.expand.clone(), tokens::TEXT_BASE).color(Role::Muted),
+        );
+        let context = conn;
+        tree.insert(Some(status), widgets::spacer());
+        let usage = tree.insert(
+            Some(status),
+            Container::new(Style {
+                flex_wrap: FlexWrap::Wrap,
+                gap: widgets::spacing(tokens::SPACE_5),
+                max_size: Size {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                ..Default::default()
+            }),
+        );
         let mut meters = Vec::new();
         for _ in 0..3 {
             let item = tree.insert(
-                Some(deck),
+                Some(usage),
                 Container::new(Style {
                     flex_direction: FlexDirection::Column,
                     gap: widgets::spacing(tokens::SPACE_1),
@@ -760,6 +837,7 @@ impl DockerScreen {
                 Some(item),
                 Label::new("")
                     .font_size(tokens::TEXT_XS)
+                    .wrap(true)
                     .color(Role::Muted)
                     .font_family(widgets::MONO),
             );
@@ -770,59 +848,6 @@ impl DockerScreen {
                 amount,
             });
         }
-        let disk = tree.insert(
-            Some(deck),
-            Button::new(t.disk_short())
-                .style(noa_gpui_platform::noa_gpui_core::widgets::ButtonStyle::Recessed)
-                .control_size(noa_gpui_platform::noa_gpui_core::widgets::ControlSize::Small),
-        );
-        let cleanup = tree.insert(
-            Some(deck_end),
-            Button::new(t.cleanup_open())
-                .style(noa_gpui_platform::noa_gpui_core::widgets::ButtonStyle::Recessed)
-                .control_size(noa_gpui_platform::noa_gpui_core::widgets::ControlSize::Small),
-        );
-        // The connection: a status dot, the engine and its address; the chevron opens
-        // the context chooser.
-        let conn = tree.insert(
-            Some(deck_end),
-            Pressable::new(Style {
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::CENTER,
-                gap: widgets::spacing(tokens::SPACE_3),
-                padding: widgets::padding_xy(tokens::SPACE_3, tokens::SPACE_1),
-                ..Default::default()
-            })
-            .label(t.context_title())
-            .tooltip(t.context_title()),
-        );
-        let conn_dot = tree.insert(
-            Some(conn),
-            Container::new(Style {
-                size: Size {
-                    width: length(tokens::DOT),
-                    height: length(tokens::DOT),
-                },
-                flex_shrink: 0.0,
-                ..Default::default()
-            })
-            .radius(tokens::DOT / 2.0)
-            .background(Role::Muted),
-        );
-        let conn_text = tree.insert(Some(conn), widgets::column(tokens::SPACE_HALF));
-        let conn_title = tree.insert(Some(conn_text), Label::new("").font_size(tokens::TEXT_SM));
-        let conn_host = tree.insert(
-            Some(conn_text),
-            Label::new("")
-                .font_size(tokens::TEXT_XS)
-                .color(Role::Muted)
-                .font_family(widgets::MONO),
-        );
-        tree.insert(
-            Some(conn),
-            SvgIcon::new(icons.expand.clone(), tokens::TEXT_BASE).color(Role::Muted),
-        );
-        let context = conn;
 
         // ---- main ----
         let main = tree.insert(Some(root), widgets::fill_column(0.0, 0.0));
@@ -1059,6 +1084,10 @@ impl DockerScreen {
             _ => (t.not_connected().to_owned(), self.tree.theme().critical),
         };
         let host = snap.target.host.clone();
+        self.tree
+            .update::<Pressable, _>(self.deck.context, |w, cx| {
+                w.set_label(cx, format!("{} · {conn_title} · {host}", t.context_title()));
+            });
         for (id, text) in [
             (self.deck.conn_title, conn_title),
             (self.deck.conn_host, host),
@@ -1231,6 +1260,7 @@ impl DockerScreen {
         self.tree.insert(
             Some(body),
             Label::new(current)
+                .wrap(true)
                 .font_size(tokens::TEXT_XS)
                 .color(Role::Muted)
                 .font_family(widgets::MONO),
@@ -1257,6 +1287,7 @@ impl DockerScreen {
             self.tree.insert(
                 Some(row),
                 Label::new(c.host.clone())
+                    .wrap(true)
                     .font_size(tokens::TEXT_XS)
                     .color(Role::Muted)
                     .font_family(widgets::MONO),
@@ -1398,11 +1429,12 @@ impl DockerScreen {
                 } else {
                     let id = Alert::new(t.prune_build_cache_title())
                         .informative_text(t.prune_build_cache_body(&model::format_bytes(size)))
-                        .button(t.prune())
                         .button(t.cancel())
+                        .button(t.prune())
+                        .cancel_button(0)
                         .open(&mut self.tree);
                     self.alerts
-                        .insert(id, vec![Some(Act::Prune(PruneKind::BuildCache)), None]);
+                        .insert(id, vec![None, Some(Act::Prune(PruneKind::BuildCache))]);
                 }
                 Ok(())
             }
@@ -1456,6 +1488,7 @@ impl DockerScreen {
                     self.tray_changed |= containers;
                 }
                 UiEvent::Notice(n) => {
+                    self.with_ctx(text, |view, cx| view.notice(&n, cx));
                     let text = model::notice_text(&n, self.t());
                     Toast::new(format!("{}{text}", toast_prefix(n.kind()))).show(&mut self.tree);
                 }
@@ -1576,7 +1609,7 @@ impl Screen for DockerScreen {
                 commands::refresh(&self.backend);
                 return;
             }
-            if *shortcut == Shortcut::command('f') && self.page != Page::Containers {
+            if *shortcut == Shortcut::command('f') && self.page == Page::Settings {
                 self.show_page(Page::Containers, text);
             }
             let shortcut = *shortcut;
@@ -1679,6 +1712,7 @@ impl Screen for DockerScreen {
     }
 
     fn prepare(&mut self, viewport: Viewport, text: &mut TextStore) -> bool {
+        self.view.fit_panes(&mut self.tree, viewport.width);
         let prepared = self.tree.prepare(viewport, text).is_some();
         #[cfg(target_os = "macos")]
         if prepared
@@ -1985,6 +2019,26 @@ mod screenshots {
                 .save_png(dir.join(format!("{page:?}.png").to_lowercase()))
                 .unwrap();
         }
+        screen.lang = Lang::Ja;
+        screen.config.theme = ThemePref::Dark;
+        screen.apply_theme();
+        screen.show_page(Page::Containers, &mut text);
+        headless
+            .render_screen(&mut screen, &mut text, (768, 700), 1.0)
+            .expect("render narrow list")
+            .save_png(dir.join("containers-ja-768.png"))
+            .unwrap();
+        screen.show_page(Page::Images, &mut text);
+        screen.with_ctx(&mut text, |view, cx| view.open_run(cx));
+        for width in [1240, 1080, 960, 760, 540] {
+            headless
+                .render_screen(&mut screen, &mut text, (width, 720), 1.0)
+                .expect("render Run")
+                .save_png(dir.join(format!("run-ja-{width}.png")))
+                .unwrap();
+        }
+        screen.lang = Lang::En;
+        screen.config.theme = Config::default().theme;
         // The settings with "Increase contrast" on: darker control borders.
         screen.config.increase_contrast = true;
         screen.apply_theme();
@@ -2198,6 +2252,56 @@ mod accessibility {
         }
         assert!(controls > 100, "only {controls} controls found");
         assert!(unnamed.is_empty(), "controls without a name: {unnamed:#?}");
+    }
+
+    #[test]
+    fn deck_keeps_controls_and_usage_in_view_when_resized() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let target = engine::ConnectTarget {
+            host: format!("unix:///run/{}/docker.sock", "long-context-".repeat(6)),
+            source: "sample".into(),
+            context: None,
+            tls: None,
+        };
+        let (backend, events) =
+            Backend::new(AppState::new(target), ConfigStore::new(Config::default()));
+        let mut screen = DockerScreen::new(backend, events);
+        super::screenshots::sample(&mut screen.snap);
+        let mut text = TextStore::new(FontOptions::default());
+        for lang in [Lang::En, Lang::Ja] {
+            screen.lang = lang;
+            screen.show_page(Page::Containers, &mut text);
+            let deck = &screen.deck;
+            let ids: Vec<_> = deck
+                .nav
+                .iter()
+                .copied()
+                .chain([deck.disk, deck.cleanup, deck.context])
+                .chain(
+                    deck.meters
+                        .iter()
+                        .flat_map(|m| [m.name, m.percent, m.amount]),
+                )
+                .collect();
+            for width in [1240.0, 960.0, 760.0, 540.0] {
+                screen.tree.prepare(Viewport::new(width, 700.0), &mut text);
+                for (index, &id) in ids.iter().enumerate() {
+                    let r = screen.tree.window_rect(id).unwrap();
+                    assert!(
+                        r.x >= 0.0 && r.right() <= width && r.width > 0.0 && r.height > 0.0,
+                        "{lang:?} {width} {id:?}: {r:?}"
+                    );
+                    for &other in &ids[..index] {
+                        let b = screen.tree.window_rect(other).unwrap();
+                        assert!(
+                            !r.intersects(&b),
+                            "{lang:?} {width} {id:?} {r:?} overlaps {other:?} {b:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn click_on(screen: &mut DockerScreen, text: &mut TextStore, vp: Viewport, id: WidgetId) {

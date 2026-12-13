@@ -320,13 +320,6 @@ impl Grid {
         if rows == *self.rows {
             return;
         }
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|k| !rows.iter().any(|r| &r.key == k))
-        {
-            self.selected = None;
-        }
         self.rows = Rc::new(rows);
         let data = GridData {
             rows: self.rows.clone(),
@@ -336,6 +329,7 @@ impl Grid {
         tree.update::<TableView, _>(self.id, |t, cx| {
             t.set_data_keeping_selection(cx, data, |d, row| d.cell(row, key_column).into_owned());
         });
+        self.sync_selection(tree);
     }
 
     /// Reads the selection after the table reported a change.
@@ -505,6 +499,62 @@ fn search_hint(t: crate::ui::i18n::Tr) -> String {
     format!("{} ({key})", t.search())
 }
 
+struct ListSearch {
+    head: WidgetId,
+    field: WidgetId,
+    count: WidgetId,
+    query: String,
+}
+
+impl ListSearch {
+    fn build(cx: &mut Ctx, head: WidgetId, name: &str) -> Self {
+        let field = cx.tree.insert(
+            Some(head),
+            SearchField::new(search_hint(cx.t), tokens::FIELD_SEARCH).capsule(false),
+        );
+        cx.tree.set_accessible_label(field, name.to_owned());
+        let count = muted(cx.tree, head, "");
+        Self {
+            head,
+            field,
+            count,
+            query: String::new(),
+        }
+    }
+
+    fn changed(&mut self, m: &Message) -> bool {
+        if m.source == self.field
+            && let Some(TextChanged(value)) = m.downcast_ref::<TextChanged>()
+        {
+            let query = value.trim().to_lowercase();
+            if self.query != query {
+                self.query = query;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn count(&self, cx: &mut Ctx, shown: usize, total: usize) {
+        let filtered = !self.query.is_empty() || shown != total;
+        cx.tree.set_hidden(self.count, !filtered);
+        if filtered {
+            cx.set_label(
+                self.count,
+                format!("{} {shown} / {total}", cx.t.visible_rows()),
+            );
+        }
+    }
+
+    fn prune_body(&self, cx: &Ctx, body: String) -> String {
+        if self.query.is_empty() {
+            body
+        } else {
+            format!("{body}\n\n{}", cx.t.prune_scope())
+        }
+    }
+}
+
 fn checked(state: CheckState) -> bool {
     state == CheckState::On
 }
@@ -562,13 +612,49 @@ impl PageView {
         }
     }
 
+    fn list_controls(&self) -> Option<(&Grid, &ListSearch)> {
+        match self {
+            Self::Containers(v) => Some((&v.table, &v.search)),
+            Self::Images(v) => Some((&v.list.table, &v.list.search)),
+            Self::Volumes(v) => Some((&v.list.table, &v.list.search)),
+            Self::Networks(v) => Some((&v.list.table, &v.list.search)),
+            _ => None,
+        }
+    }
+
     pub fn shortcut(&mut self, shortcut: Shortcut, cx: &mut Ctx) {
+        if let Some((table, search)) = self.list_controls()
+            && cx.tree.is_hidden(table.id)
+        {
+            if shortcut == Shortcut::key(Key::Delete) {
+                return;
+            }
+            if shortcut == Shortcut::command('f') {
+                cx.tree.set_hidden(search.head, false);
+                self.shortcut(Shortcut::key(Key::Escape), cx);
+            }
+        }
         match self {
             PageView::Containers(v) => v.shortcut(shortcut, cx),
             PageView::Images(v) => v.shortcut(shortcut, cx),
             PageView::Volumes(v) => v.shortcut(shortcut, cx),
             PageView::Networks(v) => v.shortcut(shortcut, cx),
             PageView::None | PageView::Settings(_) => {}
+        }
+    }
+
+    pub fn notice(&mut self, notice: &crate::dto::Notice, cx: &mut Ctx) {
+        use crate::dto::Notice;
+        match (&mut *self, notice) {
+            (Self::Images(v), Notice::Pulled(value)) => v.entry.completed(value, cx),
+            (Self::Volumes(v), Notice::VolumeCreated(value)) => v.entry.completed(value, cx),
+            (Self::Networks(v), Notice::NetworkCreated(value)) => v.entry.completed(value, cx),
+            _ => {}
+        }
+        match self {
+            PageView::Containers(v) => v.run_pane.notice(notice, cx),
+            PageView::Images(v) => v.run_pane.notice(notice, cx),
+            _ => {}
         }
     }
 
@@ -648,6 +734,71 @@ impl PageView {
         }
     }
 
+    #[cfg(test)]
+    pub fn open_run(&mut self, cx: &mut Ctx) {
+        if let PageView::Images(v) = self {
+            let table = &mut v.list.table;
+            cx.tree
+                .update::<TableView, _>(table.id, |t, u| t.select_rows(u, [0]));
+            table.sync_selection(cx.tree);
+            v.sync_bulk_buttons(cx);
+            v.act("run", cx);
+        }
+    }
+
+    pub fn fit_panes(&mut self, tree: &mut UiTree, width: f32) {
+        use noa_gpui_platform::noa_gpui_core::Widget;
+        let compact = width < tokens::SPLIT_MIN;
+        if let Self::Containers(v) = self {
+            v.compact = compact;
+        }
+        let Some((table, search)) = self.list_controls() else {
+            return;
+        };
+        let (pane, expanded) = match &*self {
+            PageView::Containers(v) => {
+                tree.set_hidden(v.detail.expand, compact);
+                let pane = if tree.is_hidden(v.detail.root) {
+                    v.run_pane.root
+                } else {
+                    v.detail.root
+                };
+                (pane, v.detail.expanded)
+            }
+            PageView::Images(v) => {
+                let pane = if tree.is_hidden(v.inspect.root) {
+                    v.run_pane.root
+                } else {
+                    v.inspect.root
+                };
+                (pane, false)
+            }
+            PageView::Volumes(v) => (v.inspect.root, false),
+            PageView::Networks(v) => (v.inspect.root, false),
+            _ => return,
+        };
+        let full = (compact || expanded) && !tree.is_hidden(pane);
+        let returning = tree.is_hidden(search.head) && !full;
+        tree.set_hidden(search.head, full);
+        if let Some(list) = tree.parent(table.id) {
+            tree.set_hidden(list, full);
+        }
+        if returning && tree.focused().is_none() {
+            tree.set_focus(Some(table.id));
+        }
+        if !tree.is_hidden(pane) {
+            let share = if full { 1.0 } else { tokens::PANE_SHARE };
+            if tree
+                .get::<Boxed>(pane)
+                .is_some_and(|c| c.style().size.width != percent(share))
+            {
+                tree.update::<Boxed, _>(pane, |c, u| {
+                    c.set_style(u, widgets::side_pane_style(share, tokens::PANE_MIN))
+                });
+            }
+        }
+    }
+
     /// Passes a new exec terminal grid size on to the shell.
     pub fn sync_terminal_size(&mut self, tree: &mut UiTree, backend: &Backend) {
         if let PageView::Containers(v) = self {
@@ -668,7 +819,9 @@ struct ComposeBox {
 }
 
 pub struct ContainersView {
-    search: WidgetId,
+    compact: bool,
+    details: WidgetId,
+    search: ListSearch,
     show_stopped: WidgetId,
     prune: WidgetId,
     /// Asks which containers have a newer image for their tag.
@@ -688,7 +841,6 @@ pub struct ContainersView {
     /// The Run form a container's Duplicate opens (in place of the detail pane).
     run_pane: RunPane,
     rows: Vec<Row>,
-    filter: String,
     collapsed: BTreeSet<String>,
     /// The network map open over the window.
     map: Option<MapSheet>,
@@ -702,23 +854,21 @@ impl ContainersView {
     fn build(root: WidgetId, collapsed: BTreeSet<String>, cx: &mut Ctx) -> Self {
         let t = cx.t;
         let head = header(cx, root, t.nav_containers());
-        let search = cx.tree.insert(
-            Some(head),
-            SearchField::new(search_hint(t), tokens::FIELD_SEARCH).capsule(false),
-        );
-        cx.tree.set_accessible_label(search, t.search_containers());
-        cx.tree.insert(Some(head), widgets::spacer());
-        let bulk = BulkBar::build(cx, head);
-        let start_selected = button(cx.tree, head, t.start_selected(0));
-        let stop_selected = button(cx.tree, head, t.stop_selected(0));
+        let search = ListSearch::build(cx, head, t.search_containers());
         let show_stopped = cx.tree.insert(
             Some(head),
             Checkbox::new(t.show_stopped()).checked(cx.config.show_stopped),
         );
+        cx.tree.insert(Some(head), widgets::spacer());
+        let bulk = BulkBar::build(cx, head);
+        let details = button(cx.tree, head, t.details());
+        let start_selected = bulk_button(cx.tree, head, t.start_selected(0));
+        let stop_selected = bulk_button(cx.tree, head, t.stop_selected(0));
         let update_all = button(cx.tree, head, t.update_all(0));
         cx.tree.set_hidden(update_all, true);
-        let check_updates = button(cx.tree, head, t.check_updates());
-        let prune = button(cx.tree, head, t.prune_stopped());
+        let maintenance = cx.tree.insert(Some(head), widgets::row(tokens::SPACE_2));
+        let check_updates = button(cx.tree, maintenance, t.check_updates());
+        let prune = button(cx.tree, maintenance, t.prune_stopped());
         let (body, root) = split(cx.tree, root);
 
         let status = Note::new(cx.tree, root);
@@ -773,6 +923,8 @@ impl ContainersView {
         let run_pane = RunPane::build(body, cx);
 
         Self {
+            compact: false,
+            details,
             search,
             show_stopped,
             prune,
@@ -795,7 +947,6 @@ impl ContainersView {
             detail,
             run_pane,
             rows: Vec::new(),
-            filter: String::new(),
             collapsed,
             map: None,
             updates: HashMap::new(),
@@ -809,7 +960,8 @@ impl ContainersView {
 
     /// The selected containers (stack rows are not removed in bulk).
     fn selected_containers(&self, cx: &Ctx) -> Vec<Container> {
-        let keys = self.table.selected_keys(cx.tree);
+        let keys: std::collections::HashSet<_> =
+            self.table.selected_keys(cx.tree).into_iter().collect();
         cx.snap
             .containers
             .iter()
@@ -827,7 +979,7 @@ impl ContainersView {
         let t = cx.t;
         self.rows = model::build_rows(
             &cx.snap.containers,
-            &self.filter,
+            &self.search.query,
             cx.config.show_stopped,
             &self.collapsed,
         );
@@ -836,12 +988,19 @@ impl ContainersView {
             .iter()
             .map(|r| container_grid_row(r, cx, &self.updates))
             .collect();
+        let previous = self.table.selected.clone();
         self.table.set_rows(cx.tree, rows);
 
-        let empty = if !self.rows.is_empty() {
+        self.search
+            .count(cx, self.table.selectable_count(), cx.snap.containers.len());
+        let empty = if !self.rows.is_empty() || !cx.connected() {
             ""
         } else if cx.snap.containers.is_empty() {
             t.no_containers()
+        } else if cx.config.show_stopped {
+            t.no_results()
+        } else if self.search.query.is_empty() {
+            t.stopped_hidden()
         } else {
             t.nothing_matches()
         };
@@ -849,9 +1008,10 @@ impl ContainersView {
         cx.enable(self.prune, cx.connected());
         cx.enable(self.check_updates, cx.connected() && !self.checking);
         self.sync_update_all(cx);
-        let n = self.selected_containers(cx).len();
+        let selection = self.selected_containers(cx);
+        let n = selection.len();
         self.bulk.sync(cx, &self.table, n);
-        self.sync_lifecycle_buttons(cx);
+        self.sync_lifecycle_buttons(&selection, cx);
         self.refresh_compose_note(cx);
         self.refresh_compose(cx);
         let selected = match self.selected_row() {
@@ -867,7 +1027,32 @@ impl ContainersView {
         cx.enable(self.detail.update, cx.connected());
         cx.enable(self.detail.networks, cx.connected());
         self.detail.forget_shells(cx);
-        self.detail.set_container(selected.as_ref(), cx);
+        let keep = self.detail.container.is_some() && self.detail.container == self.table.selected;
+        let open = !self.compact && n == 1 && self.table.selected == previous;
+        if !keep && open && self.detail.tab == Tab::Exec {
+            self.detail.tab = Tab::Logs;
+        }
+        self.detail
+            .set_container(selected.as_ref().filter(|_| keep || open), cx);
+        cx.tree
+            .set_hidden(self.details, n != 1 || self.detail.container.is_some());
+    }
+
+    fn show_tab(&mut self, tab: Tab, cx: &mut Ctx) {
+        let Some(Row::Container { id, .. }) = self.selected_row() else {
+            return;
+        };
+        let Some(container) = self.container(cx, id).cloned() else {
+            return;
+        };
+        self.run_pane.hide(cx);
+        if self.detail.container.as_ref() == Some(&container.id) {
+            self.detail.open_tab(tab, cx);
+        } else {
+            self.detail.tab = tab;
+            self.detail.set_container(Some(&container), cx);
+        }
+        cx.tree.set_hidden(self.details, true);
     }
 
     /// Asks for a Run form filled in from container `id`; it opens when it arrives.
@@ -914,7 +1099,7 @@ impl ContainersView {
                 b.set_label(ucx, label);
             }
         });
-        cx.show(self.update_all, n > 0);
+        cx.tree.set_hidden(self.update_all, n == 0);
         cx.enable(self.update_all, cx.connected());
     }
 
@@ -953,9 +1138,8 @@ impl ContainersView {
 
     /// "Start selected (n)" and "Stop selected (n)" count the selected containers each
     /// can act on.
-    fn sync_lifecycle_buttons(&self, cx: &mut Ctx) {
+    fn sync_lifecycle_buttons(&self, selected: &[Container], cx: &mut Ctx) {
         let t = cx.t;
-        let selected = self.selected_containers(cx);
         let start = selected.iter().filter(|c| model::startable(c)).count();
         let stop = selected.iter().filter(|c| model::stoppable(c)).count();
         let connected = cx.connected();
@@ -968,6 +1152,7 @@ impl ContainersView {
                     b.set_label(ucx, label);
                 }
             });
+            cx.tree.set_hidden(id, n == 0);
             cx.enable(id, connected && n > 0);
         }
     }
@@ -1030,10 +1215,7 @@ impl ContainersView {
     fn handle(&mut self, m: &Message, cx: &mut Ctx) {
         let t = cx.t;
         let src = m.source;
-        if src == self.search
-            && let Some(TextChanged(s)) = m.downcast_ref::<TextChanged>()
-        {
-            self.filter = s.clone();
+        if self.search.changed(m) {
             self.refresh(cx);
             return;
         }
@@ -1068,6 +1250,9 @@ impl ContainersView {
         }
         if self.bulk.toggle(m, &mut self.table, cx.tree) {
             return self.refresh(cx);
+        }
+        if src == self.details && m.downcast_ref::<ButtonClicked>().is_some() {
+            return self.show_tab(Tab::Logs, cx);
         }
         if self.bulk.is_remove(m) {
             let containers = self.selected_containers(cx);
@@ -1130,7 +1315,7 @@ impl ContainersView {
             } else {
                 cx.confirm(
                     t.prune_stopped_title(),
-                    &t.prune_stopped_body(stopped),
+                    &self.search.prune_body(cx, t.prune_stopped_body(stopped)),
                     t.prune(),
                     Act::Prune(PruneKind::Containers),
                 );
@@ -1200,13 +1385,13 @@ impl ContainersView {
                             t.select_rows(ucx, [index])
                         });
                         self.table.sync_selection(cx.tree);
-                        self.refresh(cx);
                         let tab = if action == "logs" {
                             Tab::Logs
                         } else {
                             Tab::Exec
                         };
-                        self.detail.open_tab(tab, cx);
+                        self.show_tab(tab, cx);
+                        self.refresh(cx);
                     }
                     _ => {}
                 }
@@ -1255,11 +1440,11 @@ impl ContainersView {
     fn shortcut(&mut self, shortcut: Shortcut, cx: &mut Ctx) {
         let container = matches!(self.selected_row(), Some(Row::Container { .. }));
         if shortcut == Shortcut::command('f') {
-            cx.tree.set_focus(Some(self.search));
+            cx.tree.set_focus(Some(self.search.field));
         } else if shortcut == Shortcut::command('l') && container {
-            self.detail.open_tab(Tab::Logs, cx);
+            self.show_tab(Tab::Logs, cx);
         } else if shortcut == Shortcut::command('e') && container {
-            self.detail.open_tab(Tab::Exec, cx);
+            self.show_tab(Tab::Exec, cx);
         } else if shortcut == Shortcut::key(Key::Escape) {
             self.table.clear_selection(cx.tree);
             self.run_pane.hide(cx);
@@ -1992,7 +2177,9 @@ impl Detail {
                 self.logs_shown = 0;
                 // Search, the count, Copy and Clear over the lines; the view
                 // follows new lines while scrolled to the bottom.
-                let bar = cx.tree.insert(Some(body), widgets::row(tokens::SPACE_3));
+                let bar = cx
+                    .tree
+                    .insert(Some(body), widgets::wrap_row(tokens::SPACE_3));
                 let search = cx.tree.insert(
                     Some(bar),
                     SearchField::new(t.search_logs(), tokens::FIELD_WIDE).capsule(false),
@@ -2404,8 +2591,79 @@ impl Detail {
 
 // ---- resource lists ----
 
+struct ResourceEntry {
+    field: WidgetId,
+    submit: WidgetId,
+    submitted: Option<String>,
+}
+
+impl ResourceEntry {
+    fn build(
+        cx: &mut Ctx,
+        head: WidgetId,
+        hint: &str,
+        name: &str,
+        action: &str,
+        width: f32,
+    ) -> Self {
+        let group = cx.tree.insert(Some(head), widgets::row(tokens::SPACE_2));
+        let field = cx.tree.insert(Some(group), TextField::new(hint, width));
+        cx.tree.set_accessible_label(field, name.to_owned());
+        let submit = button(cx.tree, group, action);
+        Self {
+            field,
+            submit,
+            submitted: None,
+        }
+    }
+
+    fn sync(&self, cx: &mut Ctx, busy: impl FnOnce(&str) -> bool) {
+        let pending = self.submitted.as_deref().is_some_and(busy);
+        cx.enable(self.submit, cx.connected() && !pending);
+    }
+
+    fn handle(
+        &mut self,
+        m: &Message,
+        cx: &mut Ctx,
+        send: fn(&Backend, &str) -> Result<(), UiError>,
+    ) -> bool {
+        if m.source == self.field && m.downcast_ref::<TextChanged>().is_some() {
+            self.submitted = None;
+            cx.enable(self.submit, cx.connected());
+            return true;
+        }
+        let submit = (m.source == self.field && m.downcast_ref::<TextSubmitted>().is_some())
+            || (m.source == self.submit && m.downcast_ref::<ButtonClicked>().is_some());
+        if submit
+            && cx.tree.is_enabled(self.submit)
+            && let Some(field) = cx.tree.get::<TextField>(self.field)
+        {
+            let value = field.text().trim().to_owned();
+            match send(cx.backend, &value) {
+                Ok(()) => self.submitted = Some(value),
+                Err(e) => {
+                    cx.tree.set_focus(Some(self.field));
+                    cx.toast(cx.t.error(&e));
+                }
+            }
+        }
+        submit
+    }
+
+    fn completed(&mut self, value: &str, cx: &mut Ctx) {
+        if self.submitted.as_deref() == Some(value) {
+            self.submitted = None;
+            cx.tree
+                .update::<TextField, _>(self.field, |f, u| f.set_text(u, ""));
+            cx.enable(self.submit, cx.connected());
+        }
+    }
+}
+
 /// A resource list whose rows end in buttons (see [`List::actions_column`]).
 struct List {
+    search: ListSearch,
     empty: Note,
     table: Grid,
 }
@@ -2433,16 +2691,35 @@ impl List {
         TableColumn::new(t.actions(), width).align(ColumnAlign::Trailing)
     }
 
-    fn build(root: WidgetId, columns: Vec<TableColumn>, cx: &mut Ctx) -> Self {
+    fn build(root: WidgetId, search: ListSearch, columns: Vec<TableColumn>, cx: &mut Ctx) -> Self {
         let empty = Note::new(cx.tree, root);
         let table = Grid::new(cx.tree, root, columns);
-        Self { empty, table }
+        Self {
+            search,
+            empty,
+            table,
+        }
     }
 
-    fn set(&mut self, cx: &mut Ctx, rows: Vec<GridRow>, empty: &str) {
-        let none = rows.is_empty();
+    fn set(&mut self, cx: &mut Ctx, mut rows: Vec<GridRow>, empty: &str) {
+        let total = rows.len();
+        let query = &self.search.query;
+        if !query.is_empty() {
+            rows.retain(|row| {
+                row.key.to_lowercase().contains(query)
+                    || row.cells.iter().any(|s| s.to_lowercase().contains(query))
+            });
+        }
+        self.search.count(cx, rows.len(), total);
+        let note = if !rows.is_empty() || !cx.connected() {
+            ""
+        } else if total == 0 {
+            empty
+        } else {
+            cx.t.no_results()
+        };
         self.table.set_rows(cx.tree, rows);
-        self.empty.set(cx, if none { empty } else { "" });
+        self.empty.set(cx, note);
     }
 
     fn selected(&self) -> Option<&str> {
@@ -2453,6 +2730,10 @@ impl List {
     /// selection, or remove it (`None` for other keys, and for Delete while
     /// disconnected or with nothing selected).
     fn shortcut(&mut self, shortcut: Shortcut, cx: &mut Ctx) -> Option<ListKey> {
+        if shortcut == Shortcut::command('f') {
+            cx.tree.set_focus(Some(self.search.field));
+            return None;
+        }
         if shortcut == Shortcut::key(Key::Escape) {
             self.table.clear_selection(cx.tree);
             return Some(ListKey::Clear);
@@ -2484,6 +2765,11 @@ impl List {
     }
 }
 
+fn bulk_button(tree: &mut UiTree, head: WidgetId, label: impl Into<String>) -> WidgetId {
+    use noa_gpui_platform::noa_gpui_core::widgets::ButtonStyle;
+    tree.insert(Some(head), Button::new(label).style(ButtonStyle::Recessed))
+}
+
 /// "Select all" and "Remove selected (n)" in a page's header, acting on a [`Grid`].
 struct BulkBar {
     select_all: WidgetId,
@@ -2493,8 +2779,8 @@ struct BulkBar {
 impl BulkBar {
     fn build(cx: &mut Ctx, head: WidgetId) -> Self {
         let t = cx.t;
-        let select_all = button(cx.tree, head, t.select_all());
-        let remove = button(cx.tree, head, t.remove_selected(0));
+        let select_all = bulk_button(cx.tree, head, t.select_all());
+        let remove = bulk_button(cx.tree, head, t.remove_selected(0));
         Self { select_all, remove }
     }
 
@@ -2503,7 +2789,9 @@ impl BulkBar {
     fn sync(&self, cx: &mut Ctx, grid: &Grid, removable: usize) {
         let t = cx.t;
         let total = grid.selectable_count();
-        let all = total > 0 && grid.selected_keys(cx.tree).len() == total;
+        let selected = grid.selected_keys(cx.tree).len();
+        let all = total > 0 && selected == total;
+        cx.tree.set_hidden(self.remove, selected == 0);
         let select_label = if all {
             t.deselect_all()
         } else {
@@ -2566,13 +2854,14 @@ impl InspectPane {
         let t = cx.t;
         let (root, inner) = side_pane(cx.tree, body);
         let bar = cx.tree.insert(Some(inner), widgets::row(tokens::SPACE_3));
+        let heading = cx.tree.insert(Some(bar), widgets::fill_column(0.0, 0.0));
         let title = cx.tree.insert(
-            Some(bar),
+            Some(heading),
             Label::new("")
+                .wrap(true)
                 .weight(tokens::WEIGHT_STRONG)
                 .font_family(widgets::MONO),
         );
-        cx.tree.insert(Some(bar), widgets::spacer());
         let close = button(cx.tree, bar, t.close());
         let text = cx.tree.insert(
             Some(inner),
@@ -2633,6 +2922,10 @@ impl InspectPane {
 struct RunPane {
     root: WidgetId,
     title: WidgetId,
+    editor: WidgetId,
+    error: WidgetId,
+    invalid: Option<WidgetId>,
+    request: Option<u64>,
     run: WidgetId,
     close: WidgetId,
     name: WidgetId,
@@ -2649,23 +2942,48 @@ struct RunPane {
 
 impl RunPane {
     fn build(body: WidgetId, cx: &mut Ctx) -> Self {
+        use noa_gpui_platform::noa_gpui_core::widgets::ScrollView;
         let t = cx.t;
         let (root, inner) = side_pane(cx.tree, body);
         let bar = cx.tree.insert(Some(inner), widgets::row(tokens::SPACE_3));
+        let heading = cx.tree.insert(Some(bar), widgets::fill_column(0.0, 0.0));
         let title = cx.tree.insert(
-            Some(bar),
+            Some(heading),
             Label::new("")
+                .wrap(true)
                 .weight(tokens::WEIGHT_STRONG)
                 .font_family(widgets::MONO),
         );
-        cx.tree.insert(Some(bar), widgets::spacer());
-        let run = button(cx.tree, bar, t.run());
         let close = button(cx.tree, bar, t.close());
-        // The hint says what to type; the name (for screen readers) stays once it goes.
+        let run = button(cx.tree, bar, t.run());
+        cx.tree
+            .insert(Some(inner), widgets::rule(tokens::RULE, Role::Separator));
+        let error = cx.tree.insert(
+            Some(inner),
+            TextView::new(3.0 * tokens::SPACE_6).read_only(true),
+        );
+        cx.tree.set_accessible_label(error, t.run_error());
+        cx.tree.set_hidden(error, true);
+        let editor = cx.tree.insert(
+            Some(inner),
+            ScrollView::new(Style {
+                flex_direction: FlexDirection::Column,
+                flex_grow: 1.0,
+                flex_basis: length(0.0),
+                gap: widgets::spacing(tokens::SPACE_2),
+                padding: widgets::padding_xy(tokens::SPACE_1, tokens::SPACE_1),
+                ..Default::default()
+            }),
+        );
         let field = |cx: &mut Ctx, hint: &'static str, name: &'static str| {
+            label(cx.tree, editor, name);
             let id = cx
                 .tree
-                .insert(Some(inner), TextField::new(hint, tokens::FIELD_WIDE));
+                .insert(Some(editor), TextField::new(hint, tokens::FIELD_WIDE));
+            use noa_gpui_platform::noa_gpui_core::{Length, StylePatch};
+            let mut style = StylePatch::default();
+            style.width = Some(Length::Percent(1.0));
+            cx.tree.set_inline_style(id, style);
             cx.tree.set_accessible_label(id, name);
             id
         };
@@ -2673,12 +2991,18 @@ impl RunPane {
         let command = field(cx, t.run_command(), t.run_command_label());
         let ports = field(cx, t.run_ports(), t.run_ports_label());
         let volumes = field(cx, t.run_volumes(), t.run_volumes_label());
-        let network = field(cx, t.run_network(), t.run_network_label());
-        let row = cx.tree.insert(Some(inner), widgets::row(tokens::SPACE_3));
         cx.tree.insert(
-            Some(row),
-            Label::new(t.run_restart()).font_size(tokens::TEXT_BASE),
+            Some(editor),
+            Label::new(t.run_hint())
+                .wrap(true)
+                .font_size(tokens::TEXT_SM)
+                .color(Role::Muted),
         );
+        let network = field(cx, t.run_network(), t.run_network_label());
+        let row = cx
+            .tree
+            .insert(Some(editor), widgets::wrap_row(tokens::SPACE_3));
+        label(cx.tree, row, t.run_restart());
         let restart = cx.tree.insert(
             Some(row),
             SegmentedControl::new(
@@ -2687,15 +3011,20 @@ impl RunPane {
             )
             .with_selected(&[0]),
         );
+        cx.tree.set_accessible_label(restart, t.run_restart());
+        label(cx.tree, editor, t.run_env_label());
         let env = cx.tree.insert(
-            Some(inner),
-            TextView::new(0.0).fill_height().placeholder(t.run_env()),
+            Some(editor),
+            TextView::new(4.0 * tokens::SPACE_6).placeholder(t.run_env()),
         );
         cx.tree.set_accessible_label(env, t.run_env_label());
-        muted(cx.tree, inner, t.run_hint());
         Self {
             root,
             title,
+            editor,
+            error,
+            invalid: None,
+            request: None,
             run,
             close,
             name,
@@ -2725,6 +3054,8 @@ impl RunPane {
     fn open(&mut self, image: &str, cx: &mut Ctx) {
         let t = cx.t;
         if self.image.as_deref() != Some(image) {
+            self.request = None;
+            self.feedback("", None, cx);
             for id in self.fields() {
                 cx.tree
                     .update::<TextField, _>(id, |f, ucx| f.set_text(ucx, ""));
@@ -2737,9 +3068,7 @@ impl RunPane {
             self.image = Some(image.to_owned());
         }
         cx.set_label(self.title, t.run_title(image));
-        cx.show(self.root, true);
-        self.sync(cx);
-        cx.tree.set_focus(Some(self.name));
+        self.show(cx);
     }
 
     fn hide(&mut self, cx: &mut Ctx) {
@@ -2749,6 +3078,8 @@ impl RunPane {
     /// Opens the form filled in from `template` (a Duplicate), to change and run.
     fn fill(&mut self, template: &RunTemplate, cx: &mut Ctx) {
         let t = cx.t;
+        self.request = None;
+        self.feedback("", None, cx);
         let form = &template.form;
         for (id, text) in [
             (self.name, &form.name),
@@ -2776,13 +3107,74 @@ impl RunPane {
             self.title,
             format!("{} · {}", t.duplicate_title(&template.source), form.image),
         );
-        cx.show(self.root, true);
-        self.sync(cx);
-        cx.tree.set_focus(Some(self.name));
+        self.show(cx);
     }
 
-    fn sync(&self, cx: &mut Ctx) {
-        cx.enable(self.run, cx.connected());
+    fn show(&mut self, cx: &mut Ctx) {
+        cx.show(self.root, true);
+        self.sync(cx);
+        self.focus_field(self.invalid.unwrap_or(self.name), cx);
+    }
+
+    fn focus_field(&self, id: WidgetId, cx: &mut Ctx) {
+        use noa_gpui_platform::noa_gpui_core::widgets::ScrollView;
+        cx.tree.set_focus(Some(id));
+        let offset = cx
+            .tree
+            .layout(id)
+            .map_or(0.0, |l| l.rect.y - tokens::SPACE_6);
+        cx.tree
+            .update::<ScrollView, _>(self.editor, |v, u| v.set_offset(u, offset.max(0.0)));
+    }
+
+    fn sync(&mut self, cx: &mut Ctx) {
+        if !cx.connected() && self.request.take().is_some() {
+            self.feedback(cx.t.run_uncertain(), None, cx);
+        }
+        let busy = self.request.is_some();
+        cx.enable(self.editor, !busy);
+        cx.enable(self.run, cx.connected() && !busy);
+        let text = if busy {
+            cx.t.run_starting()
+        } else {
+            cx.t.run()
+        };
+        cx.tree.update::<Button, _>(self.run, |b, u| {
+            if b.label() != text {
+                b.set_label(u, text);
+            }
+        });
+    }
+
+    fn feedback(&mut self, text: &str, invalid: Option<WidgetId>, cx: &mut Ctx) {
+        self.invalid = invalid;
+        cx.tree.update::<TextView, _>(self.error, |v, u| {
+            v.set_text(u, text);
+            v.select(u, 0..0);
+        });
+        cx.tree.set_hidden(self.error, text.is_empty());
+        if let Some(id) = invalid {
+            self.focus_field(id, cx);
+        }
+    }
+
+    fn notice(&mut self, notice: &crate::dto::Notice, cx: &mut Ctx) {
+        use crate::dto::{Notice, Op};
+        match notice {
+            Notice::RunStarted { request, .. } if self.request == Some(*request) => self.hide(cx),
+            Notice::RunUncertain(request) if self.request == Some(*request) => {
+                self.feedback(cx.t.run_uncertain(), None, cx);
+            }
+            Notice::Failed {
+                op: Op::Run { request, .. },
+                ..
+            } if self.request == Some(*request) => {
+                self.feedback(&model::notice_text(notice, cx.t), None, cx);
+            }
+            _ => return,
+        }
+        self.request = None;
+        self.sync(cx);
     }
 
     fn form(&self, tree: &UiTree) -> RunForm {
@@ -2808,7 +3200,12 @@ impl RunPane {
 
     /// Handles the form's controls; false when `m` is not the pane's.
     fn handle(&mut self, m: &Message, cx: &mut Ctx) -> bool {
+        use crate::dto::{Field, Reason, Refusal};
         let src = m.source;
+        if Some(src) == self.invalid && m.downcast_ref::<TextChanged>().is_some() {
+            self.feedback("", None, cx);
+            return true;
+        }
         if src == self.restart
             && let Some(SelectionChanged(i)) = m.downcast_ref::<SelectionChanged>()
         {
@@ -2827,18 +3224,38 @@ impl RunPane {
         if !submit {
             return false;
         }
+        if !cx.tree.is_enabled(self.run) || cx.tree.is_hidden(self.root) {
+            return true;
+        }
         let form = self.form(cx.tree);
         match commands::run_container(cx.backend, &form) {
-            Ok(()) => self.hide(cx),
-            Err(e) => cx.toast(cx.t.error(&e)),
+            Ok(request) => {
+                self.feedback("", None, cx);
+                self.request = Some(request);
+                self.sync(cx);
+            }
+            Err(e) => {
+                let invalid = match &e.reason {
+                    Reason::App(Refusal::Input { field, .. }) => match field {
+                        Field::Name => Some(self.name),
+                        Field::Command => Some(self.command),
+                        Field::Ports => Some(self.ports),
+                        Field::Volumes => Some(self.volumes),
+                        Field::Network => Some(self.network),
+                        Field::Environment => Some(self.env),
+                        Field::User | Field::WorkingDir => None,
+                    },
+                    _ => None,
+                };
+                self.feedback(&cx.t.error(&e), invalid, cx);
+            }
         }
         true
     }
 }
 
 pub struct ImagesView {
-    reference: WidgetId,
-    pull: WidgetId,
+    entry: ResourceEntry,
     total: WidgetId,
     prune: WidgetId,
     bulk: BulkBar,
@@ -2852,20 +3269,24 @@ impl ImagesView {
     fn build(root: WidgetId, cx: &mut Ctx) -> Self {
         let t = cx.t;
         let head = header(cx, root, t.nav_images());
+        let search = ListSearch::build(cx, head, &format!("{} · {}", t.nav_images(), t.search()));
         cx.tree.insert(Some(head), widgets::spacer());
         let total = muted(cx.tree, head, "");
         let bulk = BulkBar::build(cx, head);
-        let reference = cx.tree.insert(
-            Some(head),
-            TextField::new(t.pull_placeholder(), tokens::FIELD_WIDE),
+        let entry = ResourceEntry::build(
+            cx,
+            head,
+            t.pull_placeholder(),
+            t.pull_name(),
+            t.pull(),
+            tokens::FIELD_WIDE,
         );
-        cx.tree.set_accessible_label(reference, t.pull_name());
-        let pull = button(cx.tree, head, t.pull());
         let prune = button(cx.tree, head, t.prune_dangling());
         let pulls = Note::new(cx.tree, root);
         let (body, left) = split(cx.tree, root);
         let list = List::build(
             left,
+            search,
             vec![
                 TableColumn::new(t.col_repo_tag(), 240.0)
                     .sort(ColumnSort::Text)
@@ -2889,8 +3310,7 @@ impl ImagesView {
         let inspect = InspectPane::build(body, cx);
         let run_pane = RunPane::build(body, cx);
         Self {
-            reference,
-            pull,
+            entry,
             total,
             prune,
             bulk,
@@ -2905,7 +3325,7 @@ impl ImagesView {
         let t = cx.t;
         let connected = cx.connected();
         let now = now_secs();
-        let mut images = cx.snap.images.clone();
+        let mut images: Vec<_> = cx.snap.images.iter().collect();
         images.sort_by(|a, b| b.created.total_cmp(&a.created));
         let rows = images
             .iter()
@@ -2962,7 +3382,9 @@ impl ImagesView {
             .collect::<Vec<_>>()
             .join("\n");
         self.pulls.set(cx, &pulls);
-        cx.enable(self.pull, connected);
+        self.entry.sync(cx, |value| {
+            cx.snap.pulls.iter().any(|p| p.reference == value)
+        });
         cx.enable(self.prune, connected);
         self.run_pane.sync(cx);
         self.sync_bulk_buttons(cx);
@@ -2977,6 +3399,9 @@ impl ImagesView {
         let t = cx.t;
         if self.run_pane.handle(m, cx) || self.inspect.handle(m, cx) {
             return;
+        }
+        if self.list.search.changed(m) {
+            return self.refresh(cx);
         }
         match self.list.handle_table(m, cx) {
             Some(ListEvent::Action(action)) => {
@@ -2993,21 +3418,7 @@ impl ImagesView {
             return self.ask_remove_selected(cx);
         }
         let src = m.source;
-        let submit = (src == self.reference && m.downcast_ref::<TextSubmitted>().is_some())
-            || (src == self.pull && m.downcast_ref::<ButtonClicked>().is_some());
-        if submit {
-            let reference = cx
-                .tree
-                .get::<TextField>(self.reference)
-                .map(|f| f.text().to_owned())
-                .unwrap_or_default();
-            match commands::pull(cx.backend, &reference) {
-                Ok(()) => {
-                    cx.tree
-                        .update::<TextField, _>(self.reference, |f, ucx| f.set_text(ucx, ""));
-                }
-                Err(e) => cx.toast(cx.t.error(&e)),
-            }
+        if self.entry.handle(m, cx, commands::pull) {
             return;
         }
         if m.downcast_ref::<ButtonClicked>().is_none() {
@@ -3022,7 +3433,7 @@ impl ImagesView {
             let body = t.prune_dangling_body(dangling.len(), &size);
             cx.confirm(
                 t.prune_dangling_title(),
-                &body,
+                &self.list.search.prune_body(cx, body),
                 t.prune(),
                 Act::Prune(PruneKind::Images),
             );
@@ -3119,8 +3530,7 @@ impl ImagesView {
 }
 
 pub struct VolumesView {
-    name: WidgetId,
-    create: WidgetId,
+    entry: ResourceEntry,
     prune: WidgetId,
     bulk: BulkBar,
     list: List,
@@ -3131,18 +3541,22 @@ impl VolumesView {
     fn build(root: WidgetId, cx: &mut Ctx) -> Self {
         let t = cx.t;
         let head = header(cx, root, t.nav_volumes());
+        let search = ListSearch::build(cx, head, &format!("{} · {}", t.nav_volumes(), t.search()));
         cx.tree.insert(Some(head), widgets::spacer());
         let bulk = BulkBar::build(cx, head);
-        let name = cx.tree.insert(
-            Some(head),
-            TextField::new(t.new_volume(), tokens::FIELD_NAME),
+        let entry = ResourceEntry::build(
+            cx,
+            head,
+            t.new_volume(),
+            t.new_volume(),
+            t.create(),
+            tokens::FIELD_NAME,
         );
-        cx.tree.set_accessible_label(name, t.new_volume());
-        let create = button(cx.tree, head, t.create());
         let prune = button(cx.tree, head, t.prune_unused());
         let (body, left) = split(cx.tree, root);
         let list = List::build(
             left,
+            search,
             vec![
                 TableColumn::new(t.col_volume(), 200.0)
                     .sort(ColumnSort::Text)
@@ -3167,8 +3581,7 @@ impl VolumesView {
         );
         let inspect = InspectPane::build(body, cx);
         Self {
-            name,
-            create,
+            entry,
             prune,
             bulk,
             list,
@@ -3185,7 +3598,7 @@ impl VolumesView {
         let t = cx.t;
         let connected = cx.connected();
         let used = model::usage_counts(&cx.snap.containers, |c| &c.volumes);
-        let mut volumes = cx.snap.volumes.clone();
+        let mut volumes: Vec<_> = cx.snap.volumes.iter().collect();
         volumes.sort_by(|a, b| a.name.cmp(&b.name));
         let rows = volumes
             .iter()
@@ -3220,13 +3633,20 @@ impl VolumesView {
             })
             .collect();
         self.list.set(cx, rows, t.no_volumes());
-        cx.enable(self.create, connected);
+        self.entry.sync(cx, |value| {
+            cx.snap
+                .pending
+                .contains(&OpKey::NewVolume(value.to_owned()))
+        });
         cx.enable(self.prune, connected);
         self.sync_bulk_buttons(cx);
     }
 
     fn handle(&mut self, m: &Message, cx: &mut Ctx) {
         let t = cx.t;
+        if self.list.search.changed(m) {
+            return self.refresh(cx);
+        }
         match self.list.handle_table(m, cx) {
             Some(ListEvent::Action(action)) if action == "remove" => {
                 self.sync_bulk_buttons(cx);
@@ -3247,21 +3667,7 @@ impl VolumesView {
             return;
         }
         let src = m.source;
-        if (src == self.name && m.downcast_ref::<TextSubmitted>().is_some())
-            || (src == self.create && m.downcast_ref::<ButtonClicked>().is_some())
-        {
-            let name = cx
-                .tree
-                .get::<TextField>(self.name)
-                .map(|f| f.text().to_owned())
-                .unwrap_or_default();
-            match commands::create_volume(cx.backend, &name) {
-                Ok(()) => {
-                    cx.tree
-                        .update::<TextField, _>(self.name, |f, ucx| f.set_text(ucx, ""));
-                }
-                Err(e) => cx.toast(cx.t.error(&e)),
-            }
+        if self.entry.handle(m, cx, commands::create_volume) {
             return;
         }
         if self.bulk.toggle(m, &mut self.list.table, cx.tree) {
@@ -3286,7 +3692,7 @@ impl VolumesView {
             let body = t.prune_volumes_body(targets.len(), &size, !all);
             cx.confirm(
                 t.prune_volumes_title(),
-                &body,
+                &self.list.search.prune_body(cx, body),
                 t.prune(),
                 Act::Prune(PruneKind::Volumes),
             );
@@ -3358,8 +3764,7 @@ impl VolumesView {
 }
 
 pub struct NetworksView {
-    name: WidgetId,
-    create: WidgetId,
+    entry: ResourceEntry,
     prune: WidgetId,
     bulk: BulkBar,
     list: List,
@@ -3370,18 +3775,22 @@ impl NetworksView {
     fn build(root: WidgetId, cx: &mut Ctx) -> Self {
         let t = cx.t;
         let head = header(cx, root, t.nav_networks());
+        let search = ListSearch::build(cx, head, &format!("{} · {}", t.nav_networks(), t.search()));
         cx.tree.insert(Some(head), widgets::spacer());
         let bulk = BulkBar::build(cx, head);
-        let name = cx.tree.insert(
-            Some(head),
-            TextField::new(t.new_network(), tokens::FIELD_NAME),
+        let entry = ResourceEntry::build(
+            cx,
+            head,
+            t.new_network(),
+            t.new_network(),
+            t.create(),
+            tokens::FIELD_NAME,
         );
-        cx.tree.set_accessible_label(name, t.new_network());
-        let create = button(cx.tree, head, t.create());
         let prune = button(cx.tree, head, t.prune_unused());
         let (body, left) = split(cx.tree, root);
         let list = List::build(
             left,
+            search,
             vec![
                 TableColumn::new(t.col_network(), 200.0)
                     .sort(ColumnSort::Text)
@@ -3402,8 +3811,7 @@ impl NetworksView {
         );
         let inspect = InspectPane::build(body, cx);
         Self {
-            name,
-            create,
+            entry,
             prune,
             bulk,
             list,
@@ -3431,7 +3839,7 @@ impl NetworksView {
         let t = cx.t;
         let connected = cx.connected();
         let used = model::usage_counts(&cx.snap.containers, |c| &c.networks);
-        let mut networks = cx.snap.networks.clone();
+        let mut networks: Vec<_> = cx.snap.networks.iter().collect();
         networks.sort_by(|a, b| a.name.cmp(&b.name));
         let rows = networks
             .iter()
@@ -3467,13 +3875,20 @@ impl NetworksView {
             })
             .collect();
         self.list.set(cx, rows, t.no_networks());
-        cx.enable(self.create, connected);
+        self.entry.sync(cx, |value| {
+            cx.snap
+                .pending
+                .contains(&OpKey::NewNetwork(value.to_owned()))
+        });
         cx.enable(self.prune, connected);
         self.sync_bulk_buttons(cx);
     }
 
     fn handle(&mut self, m: &Message, cx: &mut Ctx) {
         let t = cx.t;
+        if self.list.search.changed(m) {
+            return self.refresh(cx);
+        }
         match self.list.handle_table(m, cx) {
             Some(ListEvent::Action(action)) if action == "remove" => {
                 self.sync_bulk_buttons(cx);
@@ -3505,21 +3920,7 @@ impl NetworksView {
             return self.ask_remove_selected(cx);
         }
         let src = m.source;
-        if (src == self.name && m.downcast_ref::<TextSubmitted>().is_some())
-            || (src == self.create && m.downcast_ref::<ButtonClicked>().is_some())
-        {
-            let name = cx
-                .tree
-                .get::<TextField>(self.name)
-                .map(|f| f.text().to_owned())
-                .unwrap_or_default();
-            match commands::create_network(cx.backend, &name) {
-                Ok(()) => {
-                    cx.tree
-                        .update::<TextField, _>(self.name, |f, ucx| f.set_text(ucx, ""));
-                }
-                Err(e) => cx.toast(cx.t.error(&e)),
-            }
+        if self.entry.handle(m, cx, commands::create_network) {
             return;
         }
         if m.downcast_ref::<ButtonClicked>().is_none() {
@@ -3532,7 +3933,7 @@ impl NetworksView {
             }
             cx.confirm(
                 t.prune_networks_title(),
-                &t.prune_networks_body(n),
+                &self.list.search.prune_body(cx, t.prune_networks_body(n)),
                 t.prune(),
                 Act::Prune(PruneKind::Networks),
             );
@@ -4382,6 +4783,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn localized_confirmations_cancel_on_escape_and_never_default_to_removal() {
+        use noa_gpui_platform::noa_gpui_core::{Event, widgets::AlertResponse};
+        for lang in [Lang::Ja, Lang::En] {
+            for key in [Key::Escape, Key::Enter] {
+                let mut f = Fixture::new();
+                let t = Tr(lang);
+                let mut cx = f.cx();
+                cx.t = t;
+                cx.confirm(
+                    t.prune_volumes_title(),
+                    t.prune_scope(),
+                    t.prune(),
+                    Act::Prune(PruneKind::Volumes),
+                );
+                f.layout();
+                f.tree.dispatch(
+                    Event::KeyDown {
+                        key,
+                        modifiers: Default::default(),
+                    },
+                    &mut f.text,
+                );
+                let messages = f.tree.take_messages();
+                let (source, index) = messages
+                    .iter()
+                    .find_map(|m| {
+                        m.downcast_ref::<AlertResponse>()
+                            .map(|r| (m.source, r.button))
+                    })
+                    .expect("dialog answered");
+                assert!(f.alerts[&source][index].is_none());
+                assert!(matches!(confirmed(&f), Act::Prune(PruneKind::Volumes)));
+            }
+        }
+    }
+
     /// The one action the open confirmation would run.
     fn confirmed(f: &Fixture) -> Act {
         let acts: Vec<_> = f.alerts.values().flatten().flatten().cloned().collect();
@@ -4490,6 +4928,40 @@ mod tests {
 
     fn button_label(f: &Fixture, id: WidgetId) -> String {
         f.tree.get::<Button>(id).unwrap().label().to_owned()
+    }
+
+    #[test]
+    fn filtering_keeps_only_visible_selection_and_delete_targets_the_remaining_key() {
+        use noa_gpui_platform::noa_gpui_core::Event;
+        let mut f = Fixture::new();
+        f.set_connected(true);
+        f.snap.volumes = vec![volume("alpha"), volume("beta")];
+        let mut view = VolumesView::build(f.root, &mut f.cx());
+        view.refresh(&mut f.cx());
+        let all = view.bulk.select_all;
+        click_volumes(&mut f, &mut view, all);
+        view.shortcut(Shortcut::command('f'), &mut f.cx());
+        assert_eq!(f.tree.focused(), Some(view.list.search.field));
+        for query in ["BET", "x"] {
+            f.tree.dispatch(Event::Text(query.into()), &mut f.text);
+            for m in f.tree.take_messages() {
+                view.handle(&m, &mut f.cx());
+            }
+            view.shortcut(delete(), &mut f.cx());
+            if query == "BET" {
+                assert_eq!(view.list.table.selected_keys(&f.tree), ["beta"]);
+                assert!(matches!(confirmed(&f), Act::RemoveVolume(name) if name == "beta"));
+                let alert = *f.alerts.keys().next().unwrap();
+                f.tree.close_overlay(alert, &mut f.text);
+                f.alerts.clear();
+                view.shortcut(Shortcut::command('f'), &mut f.cx());
+            } else {
+                assert!(view.list.table.rows.is_empty());
+                assert!(!f.tree.is_hidden(view.list.empty.row));
+                assert!(f.tree.is_hidden(view.bulk.remove));
+                assert!(f.alerts.is_empty());
+            }
+        }
     }
 
     /// "Select all" selects every volume (and then deselects them), and "Remove
@@ -4672,6 +5144,74 @@ mod tests {
         assert_eq!(button_label(&f, view.stop_selected), "Stop selected (1)");
         assert!(f.tree.is_enabled(view.start_selected));
         assert!(f.tree.is_enabled(view.stop_selected));
+    }
+
+    #[test]
+    fn compact_selection_keeps_bulk_controls_and_details_return_to_search() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let mut f = Fixture::new();
+        f.set_connected(true);
+        let mut other = running(ContainerState::Running);
+        other.id = "c2".into();
+        other.name = "second".into();
+        f.snap.containers = vec![running(ContainerState::Running), other];
+        let mut page = PageView::build(Page::Containers, f.root, BTreeSet::new(), &mut f.cx());
+        page.refresh(&mut f.cx());
+        page.fit_panes(&mut f.tree, 760.0);
+        let PageView::Containers(v) = &mut page else {
+            unreachable!()
+        };
+        let table = v.table.id;
+        let search = v.search.field;
+        let remove = v.bulk.remove;
+        for m in click(&mut f, v.bulk.select_all) {
+            v.handle(&m, &mut f.cx());
+        }
+        page.fit_panes(&mut f.tree, 760.0);
+        assert!(!f.tree.is_hidden(table));
+        assert!(!f.tree.is_hidden(remove));
+        page.shortcut(delete(), &mut f.cx());
+        assert!(matches!(confirmed(&f), Act::RemoveContainers(items) if items.len() == 2));
+        let alert = *f.alerts.keys().next().unwrap();
+        f.tree.close_overlay(alert, &mut f.text);
+        let PageView::Containers(v) = &mut page else {
+            unreachable!()
+        };
+        select(&mut f, &mut v.table, &[0]);
+        v.refresh(&mut f.cx());
+        assert!(!f.tree.is_hidden(v.details));
+        for m in click(&mut f, v.details) {
+            v.handle(&m, &mut f.cx());
+        }
+        page.fit_panes(&mut f.tree, 760.0);
+        assert!(f.tree.is_hidden(table));
+        page.shortcut(Shortcut::command('f'), &mut f.cx());
+        page.fit_panes(&mut f.tree, 760.0);
+        assert_eq!(f.tree.focused(), Some(search));
+        assert!(!f.tree.is_hidden(table));
+    }
+
+    #[test]
+    fn narrowing_a_selection_never_transfers_exec_to_the_remaining_container() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let mut f = Fixture::new();
+        f.set_connected(true);
+        let mut other = running(ContainerState::Running);
+        other.id = "c2".into();
+        other.name = "worker".into();
+        f.snap.containers = vec![running(ContainerState::Running), other];
+        let mut v = ContainersView::build(f.root, BTreeSet::new(), &mut f.cx());
+        v.refresh(&mut f.cx());
+        select(&mut f, &mut v.table, &[0, 1]);
+        v.show_tab(Tab::Exec, &mut f.cx());
+        assert_eq!(v.detail.container.as_deref(), Some("c1"));
+        v.search.query = "worker".into();
+        v.refresh(&mut f.cx());
+        v.refresh(&mut f.cx());
+        assert_eq!(v.table.selected_keys(&f.tree), ["c2"]);
+        assert!(!v.detail.exec.shells.contains_key("c2"));
     }
 
     /// Delete asks about the one selected container, or about all selected ones.
@@ -4901,6 +5441,118 @@ mod tests {
         f.set_connected(false);
         view.refresh(&mut f.cx());
         assert!(!f.tree.is_enabled(view.detail.update));
+    }
+
+    #[test]
+    fn completion_does_not_clear_a_new_resource_draft() {
+        use noa_gpui_platform::noa_gpui_core::Event;
+        let mut f = Fixture::new();
+        f.set_connected(true);
+        let mut v = VolumesView::build(f.root, &mut f.cx());
+        v.entry.submitted = Some("data".into());
+        f.snap.pending.push(OpKey::NewVolume("data".into()));
+        v.refresh(&mut f.cx());
+        assert!(!f.tree.is_enabled(v.entry.submit));
+        f.tree.set_focus(Some(v.entry.field));
+        f.tree.dispatch(Event::Text("cache".into()), &mut f.text);
+        for m in f.tree.take_messages() {
+            v.handle(&m, &mut f.cx());
+        }
+        v.entry.completed("data", &mut f.cx());
+        assert_eq!(
+            f.tree.get::<TextField>(v.entry.field).unwrap().text(),
+            "cache"
+        );
+        assert!(f.tree.is_enabled(v.entry.submit));
+        v.entry.submitted = Some("cache".into());
+        v.entry.completed("cache", &mut f.cx());
+        assert_eq!(f.tree.get::<TextField>(v.entry.field).unwrap().text(), "");
+    }
+
+    #[test]
+    fn run_form_points_to_the_invalid_field_and_keeps_the_other_inputs() {
+        use noa_gpui_platform::noa_gpui_core::Event;
+        let mut f = Fixture::new();
+        f.set_connected(true);
+        let mut pane = ImagesView::build(f.root, &mut f.cx()).run_pane;
+        pane.open("nginx:1.27", &mut f.cx());
+        f.tree
+            .update::<TextField, _>(pane.name, |v, u| v.set_text(u, "web"));
+        f.tree
+            .update::<TextField, _>(pane.ports, |v, u| v.set_text(u, "8080:0"));
+        for m in click(&mut f, pane.run) {
+            pane.handle(&m, &mut f.cx());
+        }
+        assert_eq!(f.tree.focused(), Some(pane.ports));
+        assert!(!f.tree.is_hidden(pane.error));
+        assert!(
+            f.tree
+                .get::<TextView>(pane.error)
+                .unwrap()
+                .text()
+                .contains("Ports")
+        );
+        f.tree
+            .update::<TextField, _>(pane.ports, |v, u| v.select(u, 5..6));
+        f.tree.dispatch(Event::Text("80".into()), &mut f.text);
+        for m in f.tree.take_messages() {
+            pane.handle(&m, &mut f.cx());
+        }
+        assert!(f.tree.is_hidden(pane.error));
+        let form = pane.form(&f.tree);
+        assert_eq!(form.name, "web");
+        assert_eq!(form.ports, "8080:80");
+        assert!(run_spec::parse(&form).is_ok());
+    }
+
+    #[test]
+    fn run_form_waits_for_its_own_result_and_recovers_from_failure() {
+        use crate::dto::{Notice, Op};
+        let mut f = Fixture::new();
+        f.set_connected(true);
+        let mut pane = ImagesView::build(f.root, &mut f.cx()).run_pane;
+        pane.open("nginx:1.27", &mut f.cx());
+        let success = |request| Notice::RunStarted {
+            label: "nginx:1.27".into(),
+            request,
+            id: "abc".into(),
+        };
+        pane.request = Some(2);
+        pane.sync(&mut f.cx());
+        pane.notice(&success(1), &mut f.cx());
+        assert!(!f.tree.is_hidden(pane.root));
+        assert!(!f.tree.is_enabled(pane.run));
+        assert!(!f.tree.is_enabled(pane.name));
+        pane.notice(
+            &Notice::Failed {
+                op: Op::Run {
+                    image: "nginx:1.27".into(),
+                    request: 2,
+                },
+                error: "port in use".into(),
+            },
+            &mut f.cx(),
+        );
+        assert!(!f.tree.is_hidden(pane.error));
+        assert!(f.tree.is_enabled(pane.run));
+        assert!(f.tree.is_enabled(pane.name));
+        pane.request = Some(3);
+        f.set_connected(false);
+        pane.sync(&mut f.cx());
+        assert!(!f.tree.is_enabled(pane.run));
+        assert!(
+            f.tree
+                .get::<TextView>(pane.error)
+                .unwrap()
+                .text()
+                .contains("Containers")
+        );
+        f.set_connected(true);
+        pane.sync(&mut f.cx());
+        assert!(f.tree.is_enabled(pane.run));
+        pane.request = Some(4);
+        pane.notice(&success(4), &mut f.cx());
+        assert!(f.tree.is_hidden(pane.root));
     }
 
     /// The Run form keeps what was typed for the same image (to fix a refused run) and

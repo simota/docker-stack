@@ -82,11 +82,15 @@ On macOS, use `⌘` instead of `Ctrl`.
 |---|---|
 | `Ctrl+1` – `Ctrl+4` | Open Containers / Images / Volumes / Networks |
 | `Ctrl+,` | Open Settings |
-| `Ctrl+F` | Focus the container search |
+| `Ctrl+F` | Search the current list (from Settings, open container search) |
 | `Ctrl+R` | Reload every list |
 | `Ctrl+L` / `Ctrl+E` | Open logs / exec for the selected container |
 | `Esc` | Clear the selection and close the pane beside the list (the detail pane or Run form on Containers, Inspect or the Run form on Images, Inspect on Volumes and Networks) |
 | `Delete` | Remove the selected containers, images, volumes or networks (asks first; built-in networks are left out) |
+
+With focus in a search field, Esc clears the query. Search matches container names, images, ID prefixes, Compose services and projects. Other lists match names, IDs and displayed values. Select all applies to visible rows. Prune always covers the whole resource type, including rows outside the search results.
+
+In removal confirmations, Esc and Return cancel. To confirm from the keyboard, move focus to the action with Tab and press Space. Pull and Create keep the submitted text until the engine reports success. Editing a new value while waiting preserves that draft.
 
 The icon buttons at the right end of each row act on that row:
 
@@ -96,7 +100,9 @@ The icon buttons at the right end of each row act on that row:
 
 Run on an image's row opens a form beside the list that creates and starts a container from it, like `docker run -d`. Its fields are a name, a command, published ports (`8080:80`, `127.0.0.1:5432:5432`, `53/udp`), named volumes (`data:/var/lib/data`, `cache:/cache:ro`; one that does not exist yet is created), a network, a restart policy and environment variables (`KEY=value`, one per line). Every field is checked before anything reaches the daemon, and the message names the field that is wrong. Host paths cannot be mounted. If the container does not start (a port already taken, say), it is removed again so the same name can be used on the next try; the form keeps what was typed for that image.
 
-With containers selected, "Start selected" and "Stop selected" start the stopped ones or stop the running ones among them.
+Run keeps the form open while the engine starts the container. If validation fails, focus returns to the field to correct. If the engine reports an error, edit the same form and retry. After a connection loss, check Containers before retrying.
+
+With containers selected, "Start selected" and "Stop selected" appear for eligible containers and show how many they will start or stop. In narrow windows, select one container and choose Details, Logs or Exec. Close the pane or form to return to the list.
 
 Exec is a terminal attached to a shell in the container; full-screen programs such as vim or top work. Each container keeps its shell while you switch to another tab or container. Before "New shell" you can set the command (bash if the container has it, else sh), the user and the working directory. When the shell ends, Enter or "Reconnect" opens a new one.
 

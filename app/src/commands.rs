@@ -204,9 +204,12 @@ pub fn container_actions(app: &Backend, ids: Vec<String>, action: ContainerActio
 }
 
 /// Creates and starts a container from the Run form (`docker run -d`).
-pub fn run_container(app: &Backend, form: &RunForm) -> R<()> {
+pub fn run_container(app: &Backend, form: &RunForm) -> R<u64> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
     let spec = run_spec::parse(form)?;
     let engine = app.state().engine()?;
+    let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
     let image = spec.image.clone();
     let label = spec.name.clone().unwrap_or_else(|| image.clone());
     let start = move || engine.run_container(spec);
@@ -214,13 +217,21 @@ pub fn run_container(app: &Backend, form: &RunForm) -> R<()> {
         app,
         OpKey::Run(label.clone()),
         &[ResourceKind::Container, ResourceKind::Volume],
-        Op::Run(image),
+        Op::Run { image, request },
         start,
         move |app, id: String| {
             let short = engine::short_id(&id).to_owned();
-            state::notice(app, Notice::RunStarted { label, id: short });
+            state::notice(
+                app,
+                Notice::RunStarted {
+                    request,
+                    label,
+                    id: short,
+                },
+            );
         },
-    )
+    )?;
+    Ok(request)
 }
 
 /// A Run form filled in from container `id`'s settings ("Duplicate"), named so it
@@ -370,8 +381,18 @@ pub fn create_volume(app: &Backend, name: &str) -> R<()> {
         OpKey::NewVolume(name.clone()),
         Op::CreateVolume(name.clone()),
     );
+    let created = name.clone();
     let start = move || engine.create_volume(&name);
-    state::run_op(app, key, &[ResourceKind::Volume], what, start, |_, ()| {})
+    state::run_op(
+        app,
+        key,
+        &[ResourceKind::Volume],
+        what,
+        start,
+        move |app, ()| {
+            state::notice(app, Notice::VolumeCreated(created));
+        },
+    )
 }
 
 pub fn create_network(app: &Backend, name: &str) -> R<()> {
@@ -381,8 +402,18 @@ pub fn create_network(app: &Backend, name: &str) -> R<()> {
         OpKey::NewNetwork(name.clone()),
         Op::CreateNetwork(name.clone()),
     );
+    let created = name.clone();
     let start = move || engine.create_network(&name);
-    state::run_op(app, key, &[ResourceKind::Network], what, start, |_, ()| {})
+    state::run_op(
+        app,
+        key,
+        &[ResourceKind::Network],
+        what,
+        start,
+        move |app, ()| {
+            state::notice(app, Notice::NetworkCreated(created));
+        },
+    )
 }
 
 pub fn prune(app: &Backend, kind: PruneKind) -> R<()> {

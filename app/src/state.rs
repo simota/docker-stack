@@ -1399,7 +1399,12 @@ where
                     refresh_with(&task_driver, *k);
                 }
             }
-            Err(e) if e.is_connection_lost() => connection_lost_with(&task_driver, generation, &e),
+            Err(e) if e.is_connection_lost() => {
+                if let Op::Run { request, .. } = what {
+                    task_driver.emit_notice(Notice::RunUncertain(request));
+                }
+                connection_lost_with(&task_driver, generation, &e);
+            }
             Err(e) => task_driver.emit_notice(Notice::Failed {
                 op: what,
                 error: e.to_string(),
@@ -2235,6 +2240,28 @@ mod tests {
         assert!(matches!(
             driver.state().snapshot().conn,
             ConnState::Connected { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_lost_run_reports_which_request_has_an_uncertain_outcome() {
+        let driver = connected(Arc::new(FakeBackend::default())).await;
+        run_op_with(
+            &driver,
+            OpKey::Run("web".into()),
+            &[],
+            Op::Run {
+                image: "nginx".into(),
+                request: 7,
+            },
+            || async { Err::<(), _>(EngineError::Transport("closed".into())) },
+            |_: &FakeDriver, ()| panic!("no success on connection loss"),
+        )
+        .unwrap();
+        settle_until(|| !driver.0.notices.lock().unwrap().is_empty()).await;
+        assert!(matches!(
+            driver.0.notices.lock().unwrap().first(),
+            Some(Notice::RunUncertain(7))
         ));
     }
 

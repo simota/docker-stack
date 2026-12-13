@@ -605,8 +605,11 @@ pub enum Op {
     Update,
     ConnectNetwork(String),
     DisconnectNetwork(String),
-    /// Run a container from this image.
-    Run(String),
+    /// Correlate the result with its form even if the same image is run again.
+    Run {
+        image: String,
+        request: u64,
+    },
     RemoveImage,
     RemoveVolume(String),
     RemoveNetwork,
@@ -626,11 +629,15 @@ pub enum Notice {
     },
     /// A container from the Run form started (`id` is its short id).
     RunStarted {
+        request: u64,
         label: String,
         id: String,
     },
     /// The daemon behind this label started.
     DaemonStarted(String),
+    RunUncertain(u64),
+    VolumeCreated(String),
+    NetworkCreated(String),
     Pulled(String),
     PullFailed {
         reference: String,
@@ -655,13 +662,16 @@ impl Notice {
     pub fn kind(&self) -> NoticeKind {
         match self {
             Notice::RunStarted { .. }
+            | Notice::VolumeCreated(_)
+            | Notice::NetworkCreated(_)
             | Notice::DaemonStarted(_)
             | Notice::Pulled(_)
             | Notice::Pruned { .. }
             | Notice::ComposeDone { .. } => NoticeKind::Success,
-            Notice::Failed { .. } | Notice::PullFailed { .. } | Notice::Error(_) => {
-                NoticeKind::Error
-            }
+            Notice::Failed { .. }
+            | Notice::RunUncertain(_)
+            | Notice::PullFailed { .. }
+            | Notice::Error(_) => NoticeKind::Error,
         }
     }
 }

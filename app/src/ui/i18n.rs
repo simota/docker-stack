@@ -119,7 +119,12 @@ fixed! {
     col_service_id: "Service / ID", "サービス / ID";
     col_image_ports: "Image & ports", "イメージとポート";
     col_status: "Status", "ステータス";
-    no_containers: "No containers — run `docker run hello-world` to create one.", "コンテナはありません。`docker run hello-world` を実行すると作成できます。";
+    no_containers: "No containers. Open Images and choose Run on an image.", "コンテナはありません。Images でイメージを選び、Run で作成できます。";
+    no_results: "No matches. Change or clear the search.", "一致する項目がありません。検索語を変更するか、検索を解除してください。";
+    stopped_hidden: "No running containers. Turn on Show stopped to see the rest.", "実行中のコンテナはありません。「停止中も表示」で確認できます。";
+    visible_rows: "Shown", "表示中";
+    details: "Details", "詳細";
+    prune_scope: "Prune includes items outside the search results.", "Prune は検索結果に含まれない項目も対象にします。";
     nothing_matches: "Nothing matches — adjust the search or show stopped containers.", "一致するものはありません。検索語を変えるか、停止中のコンテナも表示してください。";
     act_kill: "Kill", "Kill";
     kill_body: "SIGKILL stops it at once, without a graceful shutdown. Data it has not written yet may be lost.", "SIGKILL は正常終了の処理を待たずにすぐ停止します。書き込み前のデータは失われることがあります。";
@@ -196,13 +201,16 @@ fixed! {
     remove_image_title: "Remove image?", "イメージを削除しますか？";
     no_images: "No images — pull one with the field above.", "イメージはありません。上の入力欄から Pull できます。";
     run: "Run", "Run";
-    run_name: "Name (optional)", "名前（省略可）";
-    run_command: "Command (optional; the image's own if empty)", "コマンド（省略可。空ならイメージの既定）";
-    run_ports: "Ports, e.g. 8080:80, 127.0.0.1:5432:5432, 53/udp", "ポート（例: 8080:80, 127.0.0.1:5432:5432, 53/udp）";
-    run_volumes: "Named volumes, e.g. data:/var/lib/data, cache:/cache:ro", "名前付きボリューム（例: data:/var/lib/data, cache:/cache:ro）";
-    run_network: "Network (optional; bridge if empty)", "ネットワーク（省略可。空なら bridge）";
+    run_starting: "Starting…", "起動中…";
+    run_error: "Run error", "Run エラー";
+    run_uncertain: "Connection lost. Check Containers before retrying.", "接続が切れました。再試行する前に Containers で起動結果を確認してください。";
+    run_name: "Optional · auto-generated if blank", "省略可 · 空欄なら自動で命名";
+    run_command: "Optional · defaults to the image command", "省略可 · 空欄ならイメージの既定コマンド";
+    run_ports: "8080:80, 127.0.0.1:5432:5432, 53/udp", "8080:80, 127.0.0.1:5432:5432, 53/udp";
+    run_volumes: "data:/var/lib/data, cache:/cache:ro", "data:/var/lib/data, cache:/cache:ro";
+    run_network: "Optional · bridge if blank", "省略可 · 空欄なら bridge";
     run_restart: "Restart policy", "再起動ポリシー";
-    run_env: "Environment: KEY=value, one per line", "環境変数: KEY=value を 1 行に 1 つ";
+    run_env: "KEY=value, one per line", "KEY=value を 1 行に 1 つ";
     run_name_label: "Name", "名前";
     compose_output: "Compose output", "Compose の出力";
     inspect_output: "Inspect output", "Inspect の出力";
@@ -566,7 +574,7 @@ impl Tr {
         self.pick(format!("Pulling {r}"), format!("{r} を Pull しています"))
     }
     pub fn total_size(self, size: &str) -> String {
-        self.pick(format!("{size} total"), format!("合計 {size}"))
+        self.pick(format!("All images · {size}"), format!("全イメージ {size}"))
     }
     pub fn prune_dangling_body(self, n: usize, size: &str) -> String {
         self.pick(
@@ -759,7 +767,7 @@ impl Tr {
             (Lang::Ja, Op::ConnectNetwork(n)) => format!("{n} への接続"),
             (Lang::En, Op::DisconnectNetwork(n)) => format!("Disconnect {n}"),
             (Lang::Ja, Op::DisconnectNetwork(n)) => format!("{n} からの切断"),
-            (_, Op::Run(image)) => format!("Run {image}"),
+            (_, Op::Run { image, .. }) => format!("Run {image}"),
             (Lang::En, Op::RemoveImage) => "Remove image".into(),
             (Lang::Ja, Op::RemoveImage) => "イメージの削除".into(),
             (Lang::En, Op::RemoveVolume(n)) => format!("Remove volume {n}"),
@@ -832,6 +840,18 @@ impl Tr {
         self.pick(
             format!("Started {label}"),
             format!("{label} を起動しました"),
+        )
+    }
+    pub fn volume_created(self, name: &str) -> String {
+        self.pick(
+            format!("Volume ready: {name}"),
+            format!("ボリューム {name} を利用できます"),
+        )
+    }
+    pub fn network_created(self, name: &str) -> String {
+        self.pick(
+            format!("Created network {name}"),
+            format!("ネットワーク {name} を作成しました"),
         )
     }
     pub fn pulled(self, reference: &str) -> String {

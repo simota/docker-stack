@@ -44,9 +44,8 @@ pub const METER_BAR: f32 = 3.0;
 
 // ---- sizes ----
 
-/// Width of a usage meter in the command deck (narrow enough for the deck's first
-/// row to fit the default window).
-pub const METER_WIDTH: f32 = 96.0;
+/// Room for two byte amounts and their units, e.g. "999.9 MB / 999.9 GB".
+pub const METER_WIDTH: f32 = 136.0;
 /// Widths of text fields: search, pull reference, new resource name, a number.
 pub const FIELD_SEARCH: f32 = 220.0;
 pub const FIELD_WIDE: f32 = 260.0;
@@ -69,6 +68,8 @@ pub const DISK_SHARE: f32 = 40.0;
 /// The detail pane beside a list: share of the width, and its minimum.
 pub const PANE_SHARE: f32 = 0.46;
 pub const PANE_MIN: f32 = 380.0;
+/// Enough room for a usable table beside the form and its restart selector.
+pub const SPLIT_MIN: f32 = 1080.0;
 
 /// Height of a row in the lists, of an icon button in a row (it is as wide), and of
 /// a stack row's buttons.
