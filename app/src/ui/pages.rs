@@ -4196,7 +4196,7 @@ impl SettingsView {
         let engine = match &cx.snap.conn {
             ConnState::Connected { info } => format!(
                 "{} · API {} · {}/{}",
-                t.engine_title(&info.version),
+                t.engine_title(info),
                 info.api_version,
                 info.os,
                 info.arch
@@ -4469,6 +4469,7 @@ mod tests {
             self.snap.conn = if connected {
                 crate::dto::ConnState::Connected {
                     info: crate::dto::EngineInfo {
+                        kind: engine::EngineKind::Docker,
                         version: "29".into(),
                         api_version: "1.52".into(),
                         os: "linux".into(),

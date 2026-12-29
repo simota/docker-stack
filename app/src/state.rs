@@ -1742,6 +1742,7 @@ mod tests {
         let mut s = inner();
         s.conn = ConnState::Connected {
             info: dto::EngineInfo {
+                kind: engine::EngineKind::Docker,
                 version: "1".into(),
                 api_version: "1".into(),
                 os: "l".into(),
@@ -2002,6 +2003,7 @@ mod tests {
                 Ok((
                     FakeClient(backend),
                     EngineInfo {
+                        kind: engine::EngineKind::Docker,
                         version: "27.0".into(),
                         api_version: "1.46".into(),
                         os: "linux".into(),
@@ -2992,6 +2994,7 @@ mod tests {
                     Ok((
                         FakeClient(b),
                         EngineInfo {
+                            kind: engine::EngineKind::Docker,
                             version: "27.0".into(),
                             api_version: "1.46".into(),
                             os: "linux".into(),
@@ -3371,6 +3374,7 @@ mod tests {
                     Ok((
                         client,
                         EngineInfo {
+                            kind: engine::EngineKind::Docker,
                             version: "27.0".into(),
                             api_version: "1.46".into(),
                             os: "linux".into(),

@@ -218,6 +218,7 @@ impl From<engine::EngineError> for UiError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineInfo {
+    pub kind: engine::EngineKind,
     pub version: String,
     pub api_version: String,
     pub os: String,
@@ -227,6 +228,7 @@ pub struct EngineInfo {
 impl From<&engine::EngineInfo> for EngineInfo {
     fn from(i: &engine::EngineInfo) -> Self {
         EngineInfo {
+            kind: i.kind,
             version: i.version.clone(),
             api_version: i.api_version.clone(),
             os: i.os.clone(),

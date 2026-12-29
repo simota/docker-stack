@@ -19,6 +19,23 @@ use crate::{Engine, EngineError};
 
 type R<T> = Result<T, EngineError>;
 
+const FAST_DOCKER_PLATFORM: &str = "fast-docker Engine";
+
+pub(crate) fn engine_info(v: bollard::models::SystemVersion, host: &str) -> EngineInfo {
+    let kind = match v.platform {
+        Some(platform) if platform.name == FAST_DOCKER_PLATFORM => EngineKind::FastDocker,
+        _ => EngineKind::Docker,
+    };
+    EngineInfo {
+        kind,
+        version: v.version.unwrap_or_default(),
+        api_version: v.api_version.unwrap_or_default(),
+        os: v.os.unwrap_or_default(),
+        arch: v.arch.unwrap_or_default(),
+        host: host.to_owned(),
+    }
+}
+
 const STREAM_CAPACITY: usize = 256;
 /// Bounds one operation as a whole, however many requests it makes (see
 /// `REQUEST_TIMEOUT` in `lib.rs` for the bound on each request).
@@ -1357,13 +1374,32 @@ mod tests {
 
     use super::{
         container_mem_usage, convert_container, convert_event, convert_volumes, create_body,
-        event_filters, image_prune_filter, local_fs_total_bytes, run_cleanup_steps,
+        engine_info, event_filters, image_prune_filter, local_fs_total_bytes, run_cleanup_steps,
         spawn_op_with_timeout, split_reference, volume_prune_options, volume_sizes_from_items,
     };
     use crate::{
-        CleanupImages, CleanupScope, CleanupStep, CleanupVolumes, EngineError, PruneReport,
-        PublishedPort, RestartPolicy, RunSpec, VolumeMount,
+        CleanupImages, CleanupScope, CleanupStep, CleanupVolumes, EngineError, EngineKind,
+        PruneReport, PublishedPort, RestartPolicy, RunSpec, VolumeMount,
     };
+
+    #[test]
+    fn the_engine_is_named_by_the_platform_it_reports() {
+        let kind = |platform: Option<&str>| {
+            let version = bollard::models::SystemVersion {
+                platform: platform
+                    .map(|name| bollard::models::SystemVersionPlatform { name: name.into() }),
+                version: Some("0.1.0".into()),
+                ..Default::default()
+            };
+            let info = engine_info(version, "unix:///any.sock");
+            assert_eq!(info.version, "0.1.0");
+            info.kind
+        };
+        assert_eq!(kind(Some("fast-docker Engine")), EngineKind::FastDocker);
+        assert_eq!(kind(Some("Docker Desktop 4.50.0")), EngineKind::Docker);
+        assert_eq!(kind(Some("")), EngineKind::Docker);
+        assert_eq!(kind(None), EngineKind::Docker);
+    }
 
     #[test]
     fn splits_references() {

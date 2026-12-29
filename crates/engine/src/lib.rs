@@ -78,14 +78,8 @@ impl Engine {
                 .version()
                 .await
                 .map_err(|e| EngineError::classify(e, &target))?;
-            let api_version = v.api_version.unwrap_or_default();
-            let info = EngineInfo {
-                version: v.version.unwrap_or_default(),
-                api_version: api_version.clone(),
-                os: v.os.unwrap_or_default(),
-                arch: v.arch.unwrap_or_default(),
-                host: target.host.clone(),
-            };
+            let info = ops::engine_info(v, &target.host);
+            let api_version = info.api_version.clone();
             tracing::info!(
                 host = %target.host,
                 source = %target.source,

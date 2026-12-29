@@ -2,8 +2,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineKind {
+    Docker,
+    FastDocker,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineInfo {
+    pub kind: EngineKind,
     pub version: String,
     pub api_version: String,
     pub os: String,

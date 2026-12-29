@@ -5,9 +5,10 @@
 
 use crate::config::LanguagePref;
 use crate::dto::{
-    CleanupStep, ContainerAction, ContainerState, Field, InputProblem, Op, OpKey, PruneKind,
-    Reason, Refusal, RunResult, UiError,
+    CleanupStep, ContainerAction, ContainerState, EngineInfo, Field, InputProblem, Op, OpKey,
+    PruneKind, Reason, Refusal, RunResult, UiError,
 };
+use engine::EngineKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -484,8 +485,12 @@ impl Tr {
         }
     }
 
-    pub fn engine_title(self, v: &str) -> String {
-        format!("Docker Engine {v}")
+    pub fn engine_title(self, info: &EngineInfo) -> String {
+        let name = match info.kind {
+            EngineKind::Docker => "Docker Engine",
+            EngineKind::FastDocker => "Fast Docker",
+        };
+        format!("{name} {}", info.version)
     }
     pub fn retrying_in(self, msg: &str, n: u32) -> String {
         self.pick(
@@ -1081,6 +1086,23 @@ impl Tr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_engine_title_names_the_engine_that_answered() {
+        let title = |t: Tr, kind| {
+            t.engine_title(&EngineInfo {
+                kind,
+                version: "0.1.0".into(),
+                api_version: "1.57".into(),
+                os: "linux".into(),
+                arch: "arm64".into(),
+            })
+        };
+        for t in [Tr(Lang::En), Tr(Lang::Ja)] {
+            assert_eq!(title(t, EngineKind::FastDocker), "Fast Docker 0.1.0");
+            assert_eq!(title(t, EngineKind::Docker), "Docker Engine 0.1.0");
+        }
+    }
 
     #[test]
     fn system_language_follows_the_locale() {

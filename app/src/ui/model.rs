@@ -636,7 +636,7 @@ pub fn describe_conn(conn: &ConnState, target: &Target, daemon: &DaemonStatus, t
         ConnState::Connecting => base(Tone::Info, t.connecting().into(), target.host.clone()),
         ConnState::Connected { info } => base(
             Tone::Ok,
-            t.engine_title(&info.version),
+            t.engine_title(info),
             format!(
                 "API {} · {}/{} · {}",
                 info.api_version, info.os, info.arch, target.host
@@ -1896,6 +1896,7 @@ mod tests {
             revision: 1,
             conn: ConnState::Connected {
                 info: crate::dto::EngineInfo {
+                    kind: engine::EngineKind::Docker,
                     version: "29.0".into(),
                     api_version: "1.52".into(),
                     os: "linux".into(),

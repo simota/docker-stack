@@ -1829,6 +1829,7 @@ mod screenshots {
     pub(super) fn sample(s: &mut Snapshot) {
         s.conn = ConnState::Connected {
             info: EngineInfo {
+                kind: engine::EngineKind::Docker,
                 version: "29.8.2".into(),
                 api_version: "1.52".into(),
                 os: "linux".into(),
