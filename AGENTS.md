@@ -18,11 +18,12 @@ Rules for agents working in this repository. For usage and behaviour see [README
 - New behaviour comes with tests, in the `#[cfg(test)] mod tests` at the end of each file
 - Do not delete existing tests or mark them `#[ignore]` without a person's agreement
 - Fix clippy findings and warnings. Do not silence them with `#[allow(...)]`
+- Leave no `TODO`, `FIXME`, `XXX` or `HACK` note in code or docs. Unfinished work goes in the pull request's "Not checked" section
 - Commit messages follow Conventional Commits (`feat: ...`, `fix: ...`, `refactor: ...`)
 
 ## Verification
 
-- After a change, run `./scripts/verify.sh`. fmt and clippy run every time; tests run only for what the change reaches (everything when `crates/engine/`, `Cargo.toml` or `Cargo.lock` is touched). Before a pull request, run `./scripts/verify.sh --full` (the same as CI)
+- After a change, run `./scripts/verify.sh`. notes (leftover notes in code), fmt and clippy run every time; tests run only for what the change reaches (everything when `crates/engine/`, `Cargo.toml` or `Cargo.lock` is touched). Before a pull request, run `./scripts/verify.sh --full` (the same as CI)
 - A failed check is reported by name. Its full output is in `.verify/<check>.log`, and durations are in `.verify/timings`
 - When the sandbox cannot bind a Unix socket, `target::tests::preflight_connects_async_and_times_out_or_errors_without_blocking` fails with `PermissionDenied`. In that case ask the person to run `! ./scripts/verify.sh --full` and include the result in your report
 - `crates/engine/tests/live.rs` runs only with `DOCKER_STACK_LIVE=1`, and creates and removes containers, volumes and networks on the real daemon. Do not run it without a person's consent
@@ -45,6 +46,6 @@ Rules for agents working in this repository. For usage and behaviour see [README
 Cargo enforces, from the declared dependencies, the `app` → `engine` direction and that `app` cannot use bollard. Neither `scripts/verify.sh` nor CI checks these rules from the sections above; review does:
 
 - Layout: bollard types out of `engine`'s public API; no operations outside `commands.rs`; i18n strings in both English and Japanese
-- Coding: tests for new behaviour; no deleted or `#[ignore]`d tests; no `#[allow(...)]`; the commit message format
+- Coding: tests for new behaviour; no deleted or `#[ignore]`d tests; no `#[allow(...)]`; no leftover notes in docs; the commit message format
 - Safety: asking a person before changing dependencies, the verification gate or the install script (there is no CODEOWNERS)
 - Pull requests: no merge until the required checks pass (`main` has no branch protection)
