@@ -1,13 +1,41 @@
-# Docker Stack
+# Docker Stack: a native Docker GUI for Linux and macOS
 
-A desktop GUI for the local Docker Engine: containers, logs, exec, stats, images, volumes, networks and Compose projects.
+English | [日本語](README.ja.md)
+
+[![CI](https://github.com/simota/docker-stack/actions/workflows/ci.yml/badge.svg)](https://github.com/simota/docker-stack/actions/workflows/ci.yml)
+
+Docker Stack is an open-source desktop app for managing Docker containers, images, volumes, networks and Docker Compose projects. It is written in Rust, draws its own native window instead of running in Electron or a WebView, and connects to the Docker Engine you already run on Linux or macOS.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/containers-dark.webp">
+  <img src="docs/images/containers-light.webp" width="1240" alt="Docker Stack container list with standalone containers, a Docker Compose stack, and CPU, memory and disk meters">
+</picture>
+
+## Features
+
+- **Containers**: start, stop, restart, pause, kill and remove; follow logs, open a terminal with exec, watch CPU and memory
+- **Docker Compose**: up, start, restart, stop, pull and down per stack, plus a map of its services, ports and networks
+- **Image updates**: check containers for newer images and [update standalone ones](#update-a-container-to-a-newer-image) with their settings kept
+- **Run and duplicate**: create a container from an image with a form, or start from an existing container's settings
+- **Disk cleanup**: remove stopped containers and unused networks, images, volumes and build cache from one sheet
+- **Crash notices**: non-zero exits, out-of-memory kills and failing health checks
+- **Docker contexts**: switch between local, rootless and TCP daemons
+- **Desktop**: light and dark themes, keyboard shortcuts, tray icon, English and Japanese UI
+
+![Network map of a Docker Compose stack: published ports, services and the networks they join](docs/images/stack-map.webp)
+
+The screenshots show sample data.
+
+## Is it a Docker Desktop alternative?
+
+It can replace the Docker Desktop dashboard for managing containers, images, volumes, networks and Compose projects. It does not include a Docker Engine or a virtual machine, so it needs a running Docker daemon. SSH contexts, Kubernetes and Windows are not supported.
 
 ## Install
 
 There are no prebuilt packages yet. Clone the repository and build from source with `scripts/install.sh`.
 
 ```sh
-git clone git@github.com:simota/docker-stack.git
+git clone https://github.com/simota/docker-stack.git
 cd docker-stack
 ./scripts/install.sh --deps
 ```
@@ -88,9 +116,13 @@ On macOS, use `⌘` instead of `Ctrl`.
 | `Esc` | Clear the selection and close the pane beside the list (the detail pane or Run form on Containers, Inspect or the Run form on Images, Inspect on Volumes and Networks) |
 | `Delete` | Remove the selected containers, images, volumes or networks (asks first; built-in networks are left out) |
 
+### Search, selection and confirmations
+
 With focus in a search field, Esc clears the query. Search matches container names, images, ID prefixes, Compose services and projects. Other lists match names, IDs and displayed values. Select all applies to visible rows. Prune always covers the whole resource type, including rows outside the search results.
 
 In removal confirmations, Esc and Return cancel. To confirm from the keyboard, move focus to the action with Tab and press Space. Pull and Create keep the submitted text until the engine reports success. Editing a new value while waiting preserves that draft.
+
+### Container, stack and resource actions
 
 The icon buttons at the right end of each row act on that row:
 
@@ -98,13 +130,21 @@ The icon buttons at the right end of each row act on that row:
 - Stack rows: Map (a diagram of the stack's services with their published ports and the networks they join), Up, Start, Restart, Stop, Pull and Down. Click the stack row to collapse or expand it. Stacks are listed after the standalone containers
 - Rows on the other lists (Images, Volumes, Networks): Inspect and remove. Inspect on a network lists the containers attached to it
 
+### Run a container from an image
+
 Run on an image's row opens a form beside the list that creates and starts a container from it, like `docker run -d`. Its fields are a name, a command, published ports (`8080:80`, `127.0.0.1:5432:5432`, `53/udp`), named volumes (`data:/var/lib/data`, `cache:/cache:ro`; one that does not exist yet is created), a network, a restart policy and environment variables (`KEY=value`, one per line). Every field is checked before anything reaches the daemon, and the message names the field that is wrong. Host paths cannot be mounted. If the container does not start (a port already taken, say), it is removed again so the same name can be used on the next try; the form keeps what was typed for that image.
 
 Run keeps the form open while the engine starts the container. If validation fails, focus returns to the field to correct. If the engine reports an error, edit the same form and retry. After a connection loss, check Containers before retrying.
 
+### Start or stop several containers
+
 With containers selected, "Start selected" and "Stop selected" appear for eligible containers and show how many they will start or stop. In narrow windows, select one container and choose Details, Logs or Exec. Close the pane or form to return to the list.
 
+### Open a shell in a container
+
 Exec is a terminal attached to a shell in the container; full-screen programs such as vim or top work. Each container keeps its shell while you switch to another tab or container. Before "New shell" you can set the command (bash if the container has it, else sh), the user and the working directory. When the shell ends, Enter or "Reconnect" opens a new one.
+
+### Clean up unused Docker resources
 
 "Clean up…" (in the top bar, and in the disk usage popover) opens a sheet that removes unused items across resource types, in dependency order:
 
@@ -115,6 +155,8 @@ Exec is a terminal attached to a shell in the container; full-screen programs su
 5. Unused build cache
 
 Running and paused containers are never touched. The counts and sizes the sheet shows are estimates. Afterwards a notice gives what was removed and reclaimed, and which step failed if one did.
+
+### Duplicate a container
 
 "Duplicate…" in a container's detail pane opens the Run form filled in with that container's settings: its image, command, published ports, named volumes, network, restart policy and environment variables (minus what the image already sets), named `<name>-copy`. Change what you need (a port, an environment variable) and Run; the form is checked as if you had typed it. When the image tag now names a different image than the container was created from, the form runs the original image by its id.
 
@@ -130,7 +172,11 @@ What the form cannot carry is left out and listed in a notice:
 
 The daemon's own defaults and the image's settings are not listed.
 
+### Connect a container to networks
+
 "Networks…" in a container's detail pane opens a dialog with a button to connect the container to each other network and one to disconnect it from each network it is on (as `docker network connect` / `disconnect` do; the change applies without a restart). A container on the host's network, on none, or sharing another container's network cannot change its networks.
+
+### Update a container to a newer image
 
 "Update…" in a container's detail pane pulls the image tag the container was created from (`nginx:1.27`, say). When the tag now names a different image, it asks, then replaces the container with one made from that image. The container's settings (everything given to `docker run`, bind mounts and resource limits included), its name, its volumes (anonymous ones keep their data) and its networks (with aliases and static addresses) stay as they were. What the image decides (variables such as `PATH`, the command, labels) comes from the new image.
 
@@ -142,7 +188,11 @@ A running container stops for a moment and the new one starts; a stopped one is 
 - A container created from an image ID has no tag to update from
 - One started with `--rm` is refused, since stopping it would delete it with nothing to put back
 
+### Check for image updates
+
 "Check for updates" in the Containers header looks for a newer image of the tag each listed container was created from, without pulling anything (the daemon asks the registry for the tag's digest, once per tag). A container with a newer image says "Newer image available" under its status, and one whose tag already names a newer local image (pulled on the Images page, say) says "Newer image pulled". A notice gives the count, and how many could not be checked (an image only built locally, a registry that wants credentials). Containers of stacks are checked too, so it also tells when a stack's Pull and Up are due. When the check finds standalone containers with a newer image, "Update all (n)…" appears in the header. It lists them and asks, then updates each the way "Update…" does; one that fails does not stop the rest.
+
+### Crash and health notices
 
 When a container stops on its own with a non-zero exit code, or the kernel kills it for running out of memory, a notice names it and the exit code. Containers stopped, restarted or killed through Docker (from the app, the CLI or compose) are not reported, and a container a restart policy keeps bringing back is reported at most once a minute. A container with a health check (`HEALTHCHECK`) that turns unhealthy is reported too, even while it keeps running (at most once a minute per container, counted apart from exits). This works for every container on the daemon, not only those started from the app.
 
@@ -182,3 +232,11 @@ Settings live in `$XDG_CONFIG_HOME/docker-stack/config.toml` (default `~/.config
 - The app talks only to the Docker daemon. Image pulls, and the registry lookups of "Check for updates", are done by the daemon.
 - The window can only send a fixed set of operations. It cannot pass arbitrary Docker API calls or host paths: Run mounts named volumes only, and an environment variable needs its value (a bare `KEY` is not copied from the app's environment).
 - "Copy redacted" in Inspect replaces environment values that look like passwords or tokens with `<redacted>`.
+
+## Contributing
+
+[AGENTS.md](AGENTS.md) has the repository's rules and checks, and [docs/feature-map.md](docs/feature-map.md) shows where each feature's code and tests live. Report bugs and request features in [Issues](https://github.com/simota/docker-stack/issues).
+
+## License
+
+[Apache License 2.0](LICENSE). Docker Stack is an independent project, not affiliated with or endorsed by Docker, Inc. Docker is a trademark of Docker, Inc.
