@@ -1,6 +1,8 @@
 //! Compose operations shell out to `docker compose` (v2). Reimplementing the
 //! compose spec (profiles, depends_on, build, interpolation) is not worth it.
 
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -50,10 +52,39 @@ pub enum ComposeOutput {
     Exit(Result<(), String>),
 }
 
+fn path_with_install_dirs(inherited: Option<&OsStr>, home: Option<&Path>) -> OsString {
+    let mut path = inherited.unwrap_or_default().to_owned();
+    let install_dirs = ["/usr/local/bin", "/opt/homebrew/bin"]
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(home.map(|home| home.join(".local/bin")));
+    for dir in install_dirs {
+        if std::env::split_paths(&path).any(|listed| listed == dir) {
+            continue;
+        }
+        if !path.is_empty() {
+            path.push(":");
+        }
+        path.push(dir);
+    }
+    path
+}
+
+fn docker_command(inherited_path: Option<&OsStr>, home: Option<&Path>) -> Command {
+    let mut command = Command::new("docker");
+    command.env("PATH", path_with_install_dirs(inherited_path, home));
+    command
+}
+
+fn docker_command_from_env() -> Command {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    docker_command(std::env::var_os("PATH").as_deref(), home.as_deref())
+}
+
 /// Whether `docker compose` (the v2 plugin) can be run.
 pub fn compose_available() -> EngineTask<bool> {
     spawn(async {
-        let mut cmd = Command::new("docker");
+        let mut cmd = docker_command_from_env();
         cmd.args(["compose", "version"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -153,7 +184,7 @@ pub(crate) fn run_compose_with_timeout(
 ) -> EngineStream<ComposeOutput> {
     let argv = compose_argv(labels, cmd);
     let desc = format!("docker compose {}", argv[3..].join(" "));
-    let mut command = Command::new("docker");
+    let mut command = docker_command_from_env();
     command.args(&argv);
     for (k, v) in compose_env(target) {
         match v {
@@ -310,10 +341,47 @@ async fn forward_lines<R: tokio::io::AsyncBufRead + Unpin>(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
     use crate::TlsFiles;
+
+    const FINDER_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+    #[test]
+    fn install_dirs_follow_the_inherited_path_without_repeating() {
+        let home = Some(Path::new("/home/u"));
+        assert_eq!(
+            path_with_install_dirs(Some(OsStr::new(FINDER_PATH)), home),
+            "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin:/home/u/.local/bin"
+        );
+        assert_eq!(
+            path_with_install_dirs(Some(OsStr::new("/usr/local/bin:/usr/bin")), home),
+            "/usr/local/bin:/usr/bin:/opt/homebrew/bin:/home/u/.local/bin"
+        );
+        assert_eq!(
+            path_with_install_dirs(None, None),
+            "/usr/local/bin:/opt/homebrew/bin"
+        );
+    }
+
+    #[test]
+    fn docker_is_looked_up_on_the_path_given_to_the_command() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin = std::env::temp_dir().join(format!("docker-stack-path-{}", std::process::id()));
+        std::fs::create_dir_all(&bin).unwrap();
+        let docker = bin.join("docker");
+        std::fs::write(&docker, "#!/bin/sh\necho \"found $*\"\n").unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let output = handle().block_on(async {
+            docker_command(Some(bin.as_os_str()), None)
+                .args(["compose", "version"])
+                .output()
+                .await
+        });
+        std::fs::remove_dir_all(&bin).unwrap();
+        assert_eq!(output.unwrap().stdout, b"found compose version\n");
+    }
 
     #[test]
     fn argv_includes_project_dir_and_files() {
