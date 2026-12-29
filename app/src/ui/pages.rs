@@ -15,7 +15,7 @@ use noa_gpui_platform::noa_gpui_core::widgets::{
     Label, LogLine, LogView, RowSelectionChanged, RowSeparator, SearchField, SearchSubmitted,
     SegmentMode, SegmentStyle, SegmentedControl, SelectionChanged, TableColumn, TableData,
     TableView, Tag, TagStyle, Terminal, TerminalInput, TextChanged, TextField, TextSubmitted,
-    TextView, Tone,
+    TextView, Tone, Truncation,
 };
 use noa_gpui_platform::noa_gpui_core::{Key, Message, Role, Shortcut, Style, UiTree, WidgetId};
 use noa_gpui_platform::noa_gpui_scene::VectorIcon;
@@ -906,7 +906,8 @@ impl ContainersView {
             Some(bar),
             Label::new("")
                 .weight(tokens::WEIGHT_STRONG)
-                .font_size(tokens::TEXT_BASE),
+                .font_size(tokens::TEXT_BASE)
+                .truncation(Truncation::Tail),
         );
         cx.tree.insert(Some(bar), widgets::spacer());
         let compose_cancel = button(cx.tree, bar, t.cancel());
@@ -4620,6 +4621,28 @@ mod tests {
         view.refresh(&mut f.cx());
         assert!(view.rows.is_empty());
         assert_eq!(empty(&f, &view), Tr(Lang::En).stopped_hidden());
+    }
+
+    /// A failure's message can be longer than the window: Close stays within reach.
+    #[test]
+    fn a_long_compose_failure_leaves_close_on_screen() {
+        let mut f = Fixture::new();
+        f.snap.compose_runs = vec![crate::dto::ComposeRun {
+            project: "shop".into(),
+            command: "docker compose up -d".into(),
+            lines: Vec::new(),
+            result: RunResult::Failed("/a/long/path".repeat(40)),
+        }];
+        let root = f.root;
+        let mut view = ContainersView::build(root, BTreeSet::new(), &mut f.cx());
+        view.compose.project = Some("shop".into());
+        view.refresh(&mut f.cx());
+        f.layout();
+        let close = f.tree.window_rect(view.compose.close).unwrap();
+        assert!(
+            close.x > 0.0 && close.x + close.width <= 1200.0,
+            "{close:?}"
+        );
     }
 
     fn log_batch(lines: std::ops::Range<usize>) -> crate::dto::LogBatch {
