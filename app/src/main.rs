@@ -9,6 +9,7 @@ mod exits;
 mod files;
 mod logging;
 mod run_spec;
+mod stacks;
 mod state;
 mod streams;
 mod ui;
@@ -27,7 +28,7 @@ fn main() {
     let config = config::Config::load();
     let target = config.initial_target();
     let (backend, events) = backend::Backend::new(
-        state::AppState::new(target),
+        state::AppState::new(target).with_stacks_file(config::stacks_path()),
         config::ConfigStore::new(config),
     );
     state::connect(&backend, None);

@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ use crate::backend::{Backend, UiEvent};
 use crate::dto::{
     self, ConnState, Notice, Op, OpKey, Refusal, RunResult, Snapshot, StatePatch, Target, UiError,
 };
+use crate::stacks::Stacks;
 
 const MAX_BACKOFF_SECS: u32 = 30;
 const DEBOUNCE: Duration = Duration::from_millis(100);
@@ -263,6 +265,7 @@ struct DirtySlices {
     pending: bool,
     pulls: bool,
     compose_runs: bool,
+    down_stacks: bool,
     usage: bool,
 }
 
@@ -365,6 +368,9 @@ struct Inner<C = Engine> {
     next_compose_seq: u64,
     compose_tasks: BTreeMap<String, TaskHandle>,
     compose_available: Option<bool>,
+    stacks: Stacks,
+    /// Where `stacks` is saved; held while it is written. `None` keeps it in memory only.
+    stacks_file: Option<Arc<tokio::sync::Mutex<PathBuf>>>,
     usage: dto::SystemUsage,
     /// Per-volume sizes from the last `/system/df`.
     volume_sizes: BTreeMap<String, u64>,
@@ -423,6 +429,8 @@ impl<C> Inner<C> {
             next_compose_seq: 0,
             compose_tasks: BTreeMap::new(),
             compose_available: None,
+            stacks: Stacks::default(),
+            stacks_file: None,
             usage: dto::SystemUsage::default(),
             containers_loaded_gen: 0,
             usage_notify: Arc::new(tokio::sync::Notify::new()),
@@ -535,6 +543,42 @@ impl<C> Inner<C> {
             .collect()
     }
 
+    /// The remembered stacks with no container. None while the target's containers are
+    /// not known: a stack is not down because the daemon has not answered yet.
+    fn down_stacks(&self) -> Vec<String> {
+        if !self.listed_gen.contains_key(&ResourceKind::Container) {
+            return Vec::new();
+        }
+        self.stacks
+            .projects(&self.target.host)
+            .filter(|p| self.compose_labels(p).is_none())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn compose_labels(&self, project: &str) -> Option<&engine::ComposeLabels> {
+        self.containers
+            .iter()
+            .filter_map(|c| c.compose.as_ref())
+            .find(|l| l.project == project)
+    }
+
+    /// Brings the remembered stacks up to date with their containers' labels (a project
+    /// may have been moved and started again outside the app). Returns whether any changed.
+    fn follow_moved_stacks(&mut self) -> bool {
+        let host = self.target.host.clone();
+        let current: Vec<engine::ComposeLabels> = self
+            .stacks
+            .projects(&host)
+            .filter_map(|p| self.compose_labels(p).cloned())
+            .collect();
+        let mut changed = false;
+        for labels in &current {
+            changed |= self.stacks.remember(&host, labels);
+        }
+        changed
+    }
+
     fn dto_volumes(&self) -> Vec<dto::Volume> {
         self.volumes
             .iter()
@@ -562,6 +606,7 @@ impl<C> Inner<C> {
             pending: self.leases.keys(),
             pulls: self.dto_pulls(),
             compose_runs: self.dto_compose_runs(),
+            down_stacks: self.down_stacks(),
             compose_available: self.compose_available,
             usage: self.usage,
             daemon: self.dto_daemon(),
@@ -579,6 +624,7 @@ impl<C> Inner<C> {
             pending = d.pending,
             pulls = d.pulls,
             compose_runs = d.compose_runs,
+            down_stacks = d.down_stacks,
             usage = d.usage,
             "building state patch"
         );
@@ -599,6 +645,7 @@ impl<C> Inner<C> {
             pending: d.pending.then(|| self.leases.keys()),
             pulls: d.pulls.then(|| self.dto_pulls()),
             compose_runs: d.compose_runs.then(|| self.dto_compose_runs()),
+            down_stacks: (d.containers || d.down_stacks).then(|| self.down_stacks()),
             compose_available: self.compose_available,
             usage: d.usage.then_some(self.usage),
             daemon: self.dto_daemon(),
@@ -653,6 +700,7 @@ impl<C> Inner<C> {
 
     fn clear_lists(&mut self) {
         self.volume_sizes.clear();
+        self.listed_gen.clear();
         self.containers.clear();
         self.images.clear();
         self.volumes.clear();
@@ -668,6 +716,7 @@ impl<C> Inner<C> {
             pending: true,
             pulls: true,
             compose_runs: true,
+            down_stacks: true,
             usage: true,
         };
     }
@@ -680,6 +729,16 @@ impl AppState<Engine> {
 }
 
 impl<C> AppState<C> {
+    /// Reads the remembered stacks from `file`, and saves them there from now on.
+    pub fn with_stacks_file(self, file: Option<PathBuf>) -> Self {
+        if let Some(file) = file {
+            let mut inner = self.lock();
+            inner.stacks = Stacks::load_from(&file);
+            inner.stacks_file = Some(Arc::new(tokio::sync::Mutex::new(file)));
+        }
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_client(target: ConnectTarget) -> Self {
         AppState(Mutex::new(Inner::new(target)))
@@ -718,11 +777,14 @@ impl<C> AppState<C> {
 
     /// Compose labels of a project, taken from its containers (never from the UI).
     pub fn compose_labels(&self, project: &str) -> Option<engine::ComposeLabels> {
+        self.lock().compose_labels(project).cloned()
+    }
+
+    /// What to bring up `project` with when it has no container (from the app's own file,
+    /// never from the UI).
+    pub fn remembered_stack(&self, project: &str) -> Option<engine::ComposeLabels> {
         let inner = self.lock();
-        inner
-            .containers
-            .iter()
-            .find_map(|c| c.compose.clone().filter(|l| l.project == project))
+        inner.stacks.labels(&inner.target.host, project)
     }
 }
 
@@ -1285,6 +1347,9 @@ fn refresh_with<D: Driver>(driver: &D, kind: ResourceKind) {
                         if kind == ResourceKind::Container {
                             inner.containers_loaded_gen = generation;
                             inner.usage_notify.notify_one();
+                            if changed && inner.follow_moved_stacks() {
+                                save_stacks_with(&task_driver, &inner);
+                            }
                         }
                         tracing::debug!(
                             ?kind,
@@ -1510,6 +1575,11 @@ fn compose_with<D: Driver>(
         let generation = inner.generation;
         let target = inner.target.clone();
         let project = labels.project.clone();
+        // Before the command runs: Down removes the containers that say where its files are.
+        if inner.stacks.remember(&target.host, &labels) {
+            inner.dirty_slices.down_stacks = true;
+            save_stacks_with(driver, &inner);
+        }
         inner.next_compose_seq += 1;
         let seq = inner.next_compose_seq;
         inner.compose_runs.insert(
@@ -1609,6 +1679,43 @@ fn compose_with<D: Driver>(
     }
     changed_with(driver);
     Ok(())
+}
+
+/// Writes the remembered stacks in the background. A write starts after the one before it
+/// and takes the stacks as they are then, so the last one leaves the latest on disk.
+fn save_stacks_with<D: Driver>(driver: &D, inner: &Inner<D::Client>) {
+    let Some(file) = inner.stacks_file.clone() else {
+        return;
+    };
+    let task_driver = driver.clone();
+    let _ = driver.spawn(async move {
+        let path = file.lock_owned().await;
+        let stacks = task_driver.state().lock().stacks.clone();
+        let saved = tokio::task::spawn_blocking(move || stacks.save_to(&path)).await;
+        if let Err(e) = saved.map_err(std::io::Error::other).flatten() {
+            tracing::warn!(error = %e, "failed to write stacks.toml");
+            task_driver.emit_notice(Notice::Error(UiError::refused(Refusal::StacksNotSaved(
+                e.to_string(),
+            ))));
+        }
+    });
+}
+
+pub fn forget_stack(app: &Backend, project: &str) {
+    forget_stack_with(&NativeDriver(app.clone()), project);
+}
+
+fn forget_stack_with<D: Driver>(driver: &D, project: &str) {
+    {
+        let mut inner = driver.state().lock();
+        let host = inner.target.host.clone();
+        if !inner.stacks.forget(&host, project) {
+            return;
+        }
+        inner.dirty_slices.down_stacks = true;
+        save_stacks_with(driver, &inner);
+    }
+    changed_with(driver);
 }
 
 pub fn cancel_compose(app: &Backend, project: &str) -> Result<(), UiError> {
@@ -3502,5 +3609,139 @@ mod tests {
         assert!(driver.0.notices.lock().unwrap().is_empty());
         // The project is free again.
         compose_with(&driver, labels("shop"), engine::ComposeCommand::Up).unwrap();
+    }
+
+    fn stack_container(project: &str, file: &str) -> engine::ContainerSummary {
+        engine::ContainerSummary {
+            id: format!("{project}-1"),
+            name: format!("{project}-1"),
+            image: "nginx".into(),
+            state: engine::ContainerState::Running,
+            status: String::new(),
+            created: 0,
+            ports: Vec::new(),
+            compose: Some(stack_labels(project, file)),
+            networks: Vec::new(),
+            volumes: Vec::new(),
+        }
+    }
+
+    fn stack_labels(project: &str, file: &str) -> engine::ComposeLabels {
+        engine::ComposeLabels {
+            config_files: vec![file.into()],
+            ..labels(project)
+        }
+    }
+
+    /// A driver that keeps its stacks in a file of its own, removed by the caller.
+    async fn with_stacks_file(backend: Arc<FakeBackend>, name: &str) -> (FakeDriver, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ds-state-{name}-{}", std::process::id()));
+        let driver = FakeDriver::new(backend);
+        driver.state().lock().stacks_file =
+            Some(Arc::new(tokio::sync::Mutex::new(dir.join("stacks.toml"))));
+        connect_with(&driver, None);
+        settle_until(|| (driver.state().lock().listed_gen).contains_key(&ResourceKind::Container))
+            .await;
+        (driver, dir)
+    }
+
+    fn down_stacks(driver: &FakeDriver) -> Vec<String> {
+        driver.state().snapshot().down_stacks
+    }
+
+    #[tokio::test]
+    async fn a_stack_brought_down_stays_listed_across_a_restart_until_it_is_forgotten() {
+        let backend = Arc::new(FakeBackend::default());
+        *backend.containers.lock().unwrap() = vec![
+            stack_container("shop", "/src/shop.yaml"),
+            stack_container("untouched", "/src/untouched.yaml"),
+        ];
+        *backend.compose_factory.lock().unwrap() = Some(Box::new(|| {
+            Box::pin(futures::stream::iter([ComposeOutput::Exit(Ok(()))]))
+        }));
+        let (driver, dir) = with_stacks_file(backend.clone(), "down").await;
+        assert!(down_stacks(&driver).is_empty());
+
+        let shop = driver.state().compose_labels("shop").unwrap();
+        backend.containers.lock().unwrap().clear();
+        compose_with(&driver, shop, engine::ComposeCommand::Down).unwrap();
+        settle_until(|| down_stacks(&driver) == ["shop"]).await;
+        // The UI hears of it from a patch.
+        settle_until(|| {
+            let patches = driver.0.patches.lock().unwrap();
+            patches
+                .iter()
+                .any(|p| p.down_stacks.as_deref() == Some(&["shop".to_owned()]))
+        })
+        .await;
+
+        // The next run of the app: not down before the daemon has listed its containers.
+        let file = dir.join("stacks.toml");
+        settle_until(|| file.exists()).await;
+        let next = FakeDriver::new(backend.clone());
+        next.state().lock().stacks = Stacks::load_from(&file);
+        assert!(down_stacks(&next).is_empty());
+        connect_with(&next, None);
+        settle_until(|| down_stacks(&next) == ["shop"]).await;
+        assert_eq!(
+            next.state().remembered_stack("shop").unwrap().config_files,
+            ["/src/shop.yaml"]
+        );
+
+        // Another daemon has its own stacks, also while it has not answered.
+        connect_with(&next, Some(test_target("unix:///other")));
+        assert!(down_stacks(&next).is_empty());
+        assert_eq!(next.state().remembered_stack("shop"), None);
+
+        // Back up: an ordinary stack again.
+        *backend.containers.lock().unwrap() = vec![stack_container("shop", "/src/shop.yaml")];
+        refresh_with(&driver, ResourceKind::Container);
+        settle_until(|| down_stacks(&driver).is_empty()).await;
+
+        backend.containers.lock().unwrap().clear();
+        refresh_with(&driver, ResourceKind::Container);
+        settle_until(|| down_stacks(&driver) == ["shop"]).await;
+        forget_stack_with(&driver, "shop");
+        assert!(down_stacks(&driver).is_empty());
+        settle_until(|| Stacks::load_from(&file) == Stacks::default()).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_remembered_stack_follows_its_files_when_started_from_elsewhere() {
+        let backend = Arc::new(FakeBackend::default());
+        let (driver, dir) = with_stacks_file(backend.clone(), "moved").await;
+        let old = stack_labels("shop", "/old/compose.yaml");
+        compose_with(&driver, old, engine::ComposeCommand::Up).unwrap();
+
+        *backend.containers.lock().unwrap() = vec![stack_container("shop", "/new/compose.yaml")];
+        refresh_with(&driver, ResourceKind::Container);
+        let files = |s: &Stacks| s.labels("unix:///fake", "shop").map(|l| l.config_files);
+        settle_until(|| {
+            files(&Stacks::load_from(&dir.join("stacks.toml")))
+                == Some(vec!["/new/compose.yaml".into()])
+        })
+        .await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stacks_that_cannot_be_saved_are_reported_and_kept_for_this_run() {
+        let backend = Arc::new(FakeBackend::default());
+        let (driver, dir) = with_stacks_file(backend, "unsaved").await;
+        // A file where the directory should be.
+        std::fs::write(&dir, "").unwrap();
+        let shop = stack_labels("shop", "/src/shop.yaml");
+        compose_with(&driver, shop, engine::ComposeCommand::Down).unwrap();
+        settle_until(|| {
+            let notices = driver.0.notices.lock().unwrap();
+            notices.iter().any(|n| {
+                matches!(n, Notice::Error(e)
+                    if matches!(e.reason, dto::Reason::App(Refusal::StacksNotSaved(_))))
+            })
+        })
+        .await;
+        assert_eq!(down_stacks(&driver), ["shop"]);
+        std::fs::remove_file(&dir).unwrap();
     }
 }

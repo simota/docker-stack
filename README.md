@@ -14,7 +14,7 @@ Docker Stack is an open-source desktop app for managing Docker containers, image
 ## Features
 
 - **Containers**: start, stop, restart, pause, kill and remove; follow logs, open a terminal with exec, watch CPU and memory
-- **Docker Compose**: up, start, restart, stop, pull and down per stack, plus a map of its services, ports and networks
+- **Docker Compose**: up, start, restart, stop, pull and down per stack, [up again after a down](#bring-a-stack-up-again-after-down), plus a map of its services, ports and networks
 - **Image updates**: check containers for newer images and [update standalone ones](#update-a-container-to-a-newer-image) with their settings kept
 - **Run and duplicate**: create a container from an image with a form, or start from an existing container's settings
 - **Disk cleanup**: remove stopped containers and unused networks, images, volumes and build cache from one sheet
@@ -98,7 +98,7 @@ git pull
 ./scripts/install.sh --uninstall
 ```
 
-Pass the same `--prefix` you installed with. Settings (`~/.config/docker-stack/config.toml`) are kept; delete the file by hand if you no longer need it.
+Pass the same `--prefix` you installed with. Settings and the list of remembered stacks (`config.toml` and `stacks.toml` in `~/.config/docker-stack`) are kept; delete the files by hand if you no longer need them.
 
 ## Usage and reference
 
@@ -129,6 +129,15 @@ The icon buttons at the right end of each row act on that row:
 - Container rows: start, stop, restart, pause or resume, kill, logs, exec and remove (the set follows the container's state)
 - Stack rows: Map (a diagram of the stack's services with their published ports and the networks they join), Up, Start, Restart, Stop, Pull and Down. Click the stack row to collapse or expand it. Stacks are listed after the standalone containers
 - Rows on the other lists (Images, Volumes, Networks): Inspect and remove. Inspect on a network lists the containers attached to it
+
+### Bring a stack up again after Down
+
+`docker compose down` removes a stack's containers, and with them the labels that say where its compose files are. The app remembers every stack it has run a command on (Up, Start, Restart, Stop, Pull or Down), so such a stack stays in the list, marked "down", also after the app is restarted and when it was brought down from the CLI. It shows with the stopped containers (turn on Show stopped) and has two buttons:
+
+- **Up** runs `docker compose up -d` with the same project name, project directory and compose files. If the files were moved or deleted, the command fails and says so, and the stack stays in the list
+- **Forget…** takes the stack off the list after asking. Its compose files and volumes are kept
+
+A stack that has only been looked at is not remembered, nor is one whose compose file came from standard input. Stacks are remembered per daemon address, and options given on the command line (`--env-file`, `--profile`) are not carried over, as with the other stack commands.
 
 ### Run a container from an image
 
@@ -225,6 +234,8 @@ Settings live in `$XDG_CONFIG_HOME/docker-stack/config.toml` (default `~/.config
 | `language` | `"system"` | `"system"` / `"en"` / `"ja"` |
 | `tray` | `false` | Show a tray icon and keep running when the window is closed |
 | `increase_contrast` | `false` | Draw the borders of text fields, buttons and checkboxes at 3:1 or more against the background (WCAG 1.4.11) |
+
+The remembered stacks are in `stacks.toml` next to it: for each, the daemon address, the project name, the project directory and the paths of the compose files (never their contents). The app maintains this file; deleting it only empties the list of stacks that are down.
 
 ### Docker settings and network access
 

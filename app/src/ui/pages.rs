@@ -15,7 +15,7 @@ use noa_gpui_platform::noa_gpui_core::widgets::{
     Label, LogLine, LogView, RowSelectionChanged, RowSeparator, SearchField, SearchSubmitted,
     SegmentMode, SegmentStyle, SegmentedControl, SelectionChanged, TableColumn, TableData,
     TableView, Tag, TagStyle, Terminal, TerminalInput, TextChanged, TextField, TextSubmitted,
-    TextView, Tone,
+    TextView, Tone, Truncation,
 };
 use noa_gpui_platform::noa_gpui_core::{Key, Message, Role, Shortcut, Style, UiTree, WidgetId};
 use noa_gpui_platform::noa_gpui_scene::VectorIcon;
@@ -906,7 +906,8 @@ impl ContainersView {
             Some(bar),
             Label::new("")
                 .weight(tokens::WEIGHT_STRONG)
-                .font_size(tokens::TEXT_BASE),
+                .font_size(tokens::TEXT_BASE)
+                .truncation(Truncation::Tail),
         );
         cx.tree.insert(Some(bar), widgets::spacer());
         let compose_cancel = button(cx.tree, bar, t.cancel());
@@ -979,6 +980,7 @@ impl ContainersView {
         let t = cx.t;
         self.rows = model::build_rows(
             &cx.snap.containers,
+            &cx.snap.down_stacks,
             &self.search.query,
             cx.config.show_stopped,
             &self.collapsed,
@@ -995,7 +997,7 @@ impl ContainersView {
             .count(cx, self.table.selectable_count(), cx.snap.containers.len());
         let empty = if !self.rows.is_empty() || !cx.connected() {
             ""
-        } else if cx.snap.containers.is_empty() {
+        } else if cx.snap.containers.is_empty() && cx.snap.down_stacks.is_empty() {
             t.no_containers()
         } else if cx.config.show_stopped {
             t.no_results()
@@ -1176,7 +1178,10 @@ impl ContainersView {
 
     /// Says why the stack buttons are disabled when `docker compose` is missing.
     fn refresh_compose_note(&mut self, cx: &mut Ctx) {
-        let stacks = self.rows.iter().any(|r| matches!(r, Row::Group { .. }));
+        let stacks = self
+            .rows
+            .iter()
+            .any(|r| matches!(r, Row::Group { .. } | Row::DownStack { .. }));
         let notice = if stacks && cx.snap.compose_available == Some(false) {
             cx.t.compose_missing()
         } else {
@@ -1396,6 +1401,20 @@ impl ContainersView {
                     _ => {}
                 }
             }
+            Row::DownStack { project } => match action {
+                "up" => {
+                    self.compose.project = Some(project.clone());
+                    let r = commands::compose(cx.backend, project, ComposeCommand::Up);
+                    cx.attempt(r);
+                }
+                "forget" => cx.confirm(
+                    &t.forget_stack_title(project),
+                    t.forget_stack_body(),
+                    t.forget(),
+                    Act::ForgetStack(project.clone()),
+                ),
+                _ => {}
+            },
             Row::Group { project, .. } => {
                 let cmd = match action {
                     "up" => ComposeCommand::Up,
@@ -1571,6 +1590,18 @@ fn container_grid_row(row: &Row, cx: &Ctx, updates: &HashMap<String, Freshness>)
             .enabled(!busy)
     };
     match row {
+        Row::DownStack { project } => {
+            let busy = (cx.snap.pending).contains(&OpKey::Compose(project.clone()));
+            let mut cells = vec![String::new(); 5];
+            cells[1] = project.clone();
+            GridRow::new(row.key(), cells)
+                .note(1, t.stack_down())
+                .dot(1, Tone::Neutral)
+                .group(vec![
+                    compose("up", t.verb_up(), stack_busy(project)),
+                    compose("forget", t.forget_ellipsis(), busy),
+                ])
+        }
         Row::Group {
             project,
             running,
@@ -4530,6 +4561,88 @@ mod tests {
                 "{state:?}"
             );
         }
+    }
+
+    /// A stack that is down offers Up and Forget; Forget asks first, and both wait for a
+    /// running command.
+    #[test]
+    fn a_down_stack_offers_up_and_forget() {
+        let mut f = Fixture::new();
+        f.set_connected(true);
+        f.snap.compose_available = Some(true);
+        f.snap.down_stacks = vec!["shop".into()];
+        let row = Row::DownStack {
+            project: "shop".into(),
+        };
+        let buttons = |f: &mut Fixture| {
+            let grid = container_grid_row(&row, &f.cx(), &HashMap::new());
+            assert!(grid.group);
+            grid.group_buttons
+        };
+        let expected = |up, forget| {
+            let t = Tr(Lang::En);
+            [
+                ("up", t.verb_up(), up),
+                ("forget", t.forget_ellipsis(), forget),
+            ]
+            .map(|(action, label, on)| {
+                CellButton::new(action)
+                    .label(label)
+                    .height(GROUP_BUTTON)
+                    .enabled(on)
+            })
+        };
+        assert_eq!(buttons(&mut f), expected(true, true));
+        f.snap.compose_available = Some(false);
+        assert_eq!(buttons(&mut f), expected(false, true));
+        f.snap.compose_available = Some(true);
+        f.snap.pending = vec![OpKey::Compose("shop".into())];
+        assert_eq!(buttons(&mut f), expected(false, false));
+        f.snap.pending.clear();
+
+        let root = f.root;
+        let mut view = ContainersView::build(root, BTreeSet::new(), &mut f.cx());
+        view.refresh(&mut f.cx());
+        assert_eq!(view.rows, std::slice::from_ref(&row));
+        let empty = |f: &Fixture, view: &ContainersView| {
+            f.tree
+                .get::<Label>(view.empty.label)
+                .unwrap()
+                .text()
+                .to_owned()
+        };
+        assert_eq!(empty(&f, &view), "");
+        view.row_action(&row, 0, "forget", &mut f.cx());
+        let acts: Vec<_> = f.alerts.values().flatten().flatten().collect();
+        assert!(matches!(acts[..], [Act::ForgetStack(p)] if p == "shop"));
+
+        // Hidden with the stopped containers, and the page says how to see it.
+        f.config.show_stopped = false;
+        view.refresh(&mut f.cx());
+        assert!(view.rows.is_empty());
+        assert_eq!(empty(&f, &view), Tr(Lang::En).stopped_hidden());
+    }
+
+    /// A failure's message can be longer than the window: Close stays within reach.
+    #[test]
+    fn a_long_compose_failure_leaves_close_on_screen() {
+        let mut f = Fixture::new();
+        f.snap.compose_runs = vec![crate::dto::ComposeRun {
+            project: "shop".into(),
+            command: "docker compose up -d".into(),
+            lines: Vec::new(),
+            result: RunResult::Failed("/a/long/path".repeat(40)),
+        }];
+        let root = f.root;
+        let mut view = ContainersView::build(root, BTreeSet::new(), &mut f.cx());
+        view.compose.project = Some("shop".into());
+        view.refresh(&mut f.cx());
+        f.layout();
+        let close = f.tree.window_rect(view.compose.close).unwrap();
+        assert!(
+            close.x > 0.0 && close.x + close.width <= 1200.0,
+            "{close:?}"
+        );
     }
 
     fn log_batch(lines: std::ops::Range<usize>) -> crate::dto::LogBatch {

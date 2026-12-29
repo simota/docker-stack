@@ -140,6 +140,8 @@ pub enum Act {
     /// Connect a container (id) to a network (`true`), or disconnect it.
     ContainerNetwork(String, String, bool),
     Compose(String, ComposeCommand),
+    /// Drops a stack that is down from the list.
+    ForgetStack(String),
     Prune(PruneKind),
     RemoveImage(String, bool),
     /// Images with whether each is forced.
@@ -1418,6 +1420,10 @@ impl DockerScreen {
                 commands::container_network(&b, id, network, connect)
             }
             Act::Compose(project, command) => commands::compose(&b, &project, command),
+            Act::ForgetStack(project) => {
+                commands::forget_stack(&b, &project);
+                Ok(())
+            }
             Act::AskPruneBuildCache => {
                 let size = self
                     .snap
@@ -1837,6 +1843,7 @@ mod screenshots {
             },
         };
         s.compose_available = Some(true);
+        s.down_stacks = vec!["blog".into()];
         s.containers = vec![
             container("shop-web-1", ContainerState::Running, Some(("shop", "web"))),
             container("shop-db-1", ContainerState::Running, Some(("shop", "db"))),
@@ -1960,6 +1967,7 @@ mod screenshots {
             pending: None,
             pulls: None,
             compose_runs: None,
+            down_stacks: None,
             usage: Some(SystemUsage {
                 cpu_used_cores: Some(1.5),
                 ..s.usage
@@ -1968,6 +1976,9 @@ mod screenshots {
         assert!(model::meters_only(s, &tick));
         let mut other = tick.clone();
         other.compose_available = None;
+        assert!(!model::meters_only(s, &other));
+        other = tick.clone();
+        other.down_stacks = Some(Vec::new());
         assert!(!model::meters_only(s, &other));
         other = tick.clone();
         other.usage.as_mut().unwrap().disk_breakdown = None;

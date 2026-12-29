@@ -130,6 +130,10 @@ fixed! {
     act_kill: "Kill", "Kill";
     kill_body: "SIGKILL stops it at once, without a graceful shutdown. Data it has not written yet may be lost.", "SIGKILL は正常終了の処理を待たずにすぐ停止します。書き込み前のデータは失われることがあります。";
     compose_down_body: "All containers and networks of this project will be removed. Named volumes are kept.", "このプロジェクトのコンテナとネットワークをすべて削除します。名前付きボリュームは残ります。";
+    stack_down: "down", "down 済み";
+    forget: "Forget", "一覧から外す";
+    forget_ellipsis: "Forget…", "一覧から外す…";
+    forget_stack_body: "The stack leaves this list. Its compose files and volumes are kept. To list it again, start it with docker compose and run a command on it here.", "この一覧から外します。compose ファイルとボリュームは残ります。再び一覧に残すには、docker compose で起動してから、ここで操作してください。";
     compose_missing: "docker compose not found", "docker compose が見つかりません";
     compose_running: "running…", "実行中…";
     compose_done: "done", "完了";
@@ -353,6 +357,14 @@ impl Tr {
                 format!("Could not read the Docker contexts: {e}"),
                 format!("Docker context を読み込めませんでした: {e}"),
             ),
+            Refusal::StacksNotSaved(e) => pick(
+                format!(
+                    "The list of stacks could not be saved, so one that is down may be missing after a restart: {e}"
+                ),
+                format!(
+                    "Stack の一覧を保存できませんでした。次回の起動後、down 済みの Stack が表示されないことがあります: {e}"
+                ),
+            ),
             Refusal::SettingsNotSaved(e) => pick(
                 format!("Could not save settings: {e}"),
                 format!("設定を保存できませんでした: {e}"),
@@ -555,6 +567,12 @@ impl Tr {
         self.pick(
             format!("Bring down {p}?"),
             format!("{p} を down しますか？"),
+        )
+    }
+    pub fn forget_stack_title(self, p: &str) -> String {
+        self.pick(
+            format!("Forget {p}?"),
+            format!("{p} を一覧から外しますか？"),
         )
     }
     pub fn network_map_title(self, project: &str) -> String {
@@ -1177,6 +1195,7 @@ mod tests {
             ),
             (Refusal::ContextsUnavailable(e("io")), vec!["io"]),
             (Refusal::SettingsNotSaved(e("disk full")), vec!["disk full"]),
+            (Refusal::StacksNotSaved(e("disk full")), vec!["disk full"]),
             (Refusal::BadName, vec![]),
             (Refusal::NothingToCleanUp, vec![]),
             (Refusal::BadImageReference, vec![]),
