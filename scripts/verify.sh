@@ -4,7 +4,7 @@
 # merge-base with main. `--full`: every test. Exit 1: the last line names the checks
 # that failed, and each one's full output is in .verify/<name>.log.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 2
 mkdir -p .verify
 rm -f .verify/*.log
 : >.verify/timings
@@ -31,6 +31,11 @@ scope=none
 if [ "${1:-}" = "--full" ]; then
   scope=workspace
 else
+  base=${VERIFY_BASE:-$(git merge-base HEAD main)}
+  if ! git rev-parse --quiet --verify "$base^{tree}" >/dev/null; then
+    echo "verify: FAILED: no base to compare with; set VERIFY_BASE or run --full"
+    exit 2
+  fi
   while IFS= read -r path; do
     if [ ! -e "$path" ] || [[ $path =~ $widens ]]; then
       echo "verify: $path widens the change to every test"
@@ -38,7 +43,7 @@ else
       break
     fi
     [[ $path =~ ^app/ ]] && scope=app
-  done < <({ git diff --name-only "${VERIFY_BASE:-$(git merge-base HEAD main)}" --; git ls-files --others --exclude-standard; } | sort -u)
+  done < <({ git diff --name-only "$base" --; git ls-files --others --exclude-standard; } | sort -u)
 fi
 
 run fmt    cargo fmt --all -- --check
