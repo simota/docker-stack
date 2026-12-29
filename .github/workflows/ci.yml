@@ -31,7 +31,6 @@ jobs:
       # The packages scripts/install.sh --deps installs with apt.
       - run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libxkbcommon0 libvulkan1 mesa-vulkan-drivers
       # The checks themselves live in scripts/verify.sh, the same command people and agents run.
-      # #TODO(agent): UNVERIFIED — no pull request has run this workflow yet; confirm it on the first one.
       - run: ./scripts/verify.sh --full
         working-directory: docker-stack
       - if: failure()
