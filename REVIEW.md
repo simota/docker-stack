@@ -9,7 +9,7 @@ Rules for reviewing a pull request. The rules for writing one are in [AGENTS.md]
 
 ## Do not report
 
-- What `./scripts/verify.sh` checks: `notes`, `fmt`, `clippy`, `test`
+- What `./scripts/verify.sh` checks: `notes`, `fmt`, `clippy`, `test`, `secrets`, `audit`
 - The contents of `Cargo.lock` beyond which dependencies were added or updated
 
 ## Always check
