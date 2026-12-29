@@ -468,11 +468,17 @@ pub fn pull(app: &Backend, reference: &str) -> R<()> {
     state::pull(app, app.state().engine()?, reference)
 }
 
-/// Runs `docker compose` for a project known from its containers' labels.
+/// Runs `docker compose` for a project known from its containers' labels, or brings up
+/// a remembered one that has no container left.
 pub fn compose(app: &Backend, project: &str, command: ComposeCommand) -> R<()> {
     let labels = app
         .state()
         .compose_labels(project)
+        .or_else(|| {
+            (command == ComposeCommand::Up)
+                .then(|| app.state().remembered_stack(project))
+                .flatten()
+        })
         .ok_or_else(|| refused(Refusal::UnknownComposeProject(project.to_owned())))?;
     state::compose(app, labels, command.into())
 }
@@ -480,6 +486,11 @@ pub fn compose(app: &Backend, project: &str, command: ComposeCommand) -> R<()> {
 /// Cancels an active `docker compose` run for `project`.
 pub fn cancel_compose(app: &Backend, project: &str) -> R<()> {
     state::cancel_compose(app, project)
+}
+
+/// Drops a stack that is down from the list. Its compose files and volumes stay.
+pub fn forget_stack(app: &Backend, project: &str) {
+    state::forget_stack(app, project);
 }
 
 /// Dismisses a finished `docker compose` run output card for `project`.
@@ -580,8 +591,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        Refusal, UiError, UpdateOutcome, copy_name, each, env_key, resolve_target_for_context,
-        update_outcome,
+        ComposeCommand, Refusal, UiError, UpdateOutcome, copy_name, each, env_key,
+        resolve_target_for_context, update_outcome,
     };
     use crate::config::{Config, ConfigStore};
 
@@ -711,6 +722,50 @@ mod tests {
         release_tx.send(()).unwrap();
         let saved = save_fut.await.unwrap();
         assert_eq!(saved.context.as_deref(), Some("prod"));
+    }
+
+    /// A stack with no container can only be brought up: the other commands say, as for
+    /// an unknown project, that there is nothing to act on.
+    #[tokio::test]
+    async fn a_down_stack_takes_no_command_but_up() {
+        let dir = std::env::temp_dir().join(format!("ds-commands-{}", std::process::id()));
+        let file = dir.join("stacks.toml");
+        let mut stacks = crate::stacks::Stacks::default();
+        stacks.remember(
+            "unix:///nonexistent.sock",
+            &engine::ComposeLabels {
+                project: "shop".into(),
+                config_files: vec!["/src/shop.yaml".into()],
+                ..Default::default()
+            },
+        );
+        stacks.save_to(&file).unwrap();
+        let target = engine::ConnectTarget {
+            host: "unix:///nonexistent.sock".into(),
+            source: "test".into(),
+            context: None,
+            tls: None,
+        };
+        let (app, _rx) = crate::backend::Backend::new(
+            crate::state::AppState::new(target).with_stacks_file(Some(file)),
+            ConfigStore::new(Config::default()),
+        );
+        let unknown = |p: &str| Err(UiError::refused(Refusal::UnknownComposeProject(p.into())));
+        for command in [
+            ComposeCommand::Down,
+            ComposeCommand::Stop,
+            ComposeCommand::Start,
+            ComposeCommand::Restart,
+            ComposeCommand::Pull,
+        ] {
+            assert_eq!(super::compose(&app, "shop", command), unknown("shop"));
+        }
+        assert_eq!(
+            super::compose(&app, "other", ComposeCommand::Up),
+            unknown("other")
+        );
+        assert!(app.state().remembered_stack("shop").is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

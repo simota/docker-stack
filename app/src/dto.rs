@@ -37,6 +37,7 @@ impl UiError {
             | Refusal::UnsupportedContext { .. }
             | Refusal::ContextsUnavailable(_)
             | Refusal::SettingsNotSaved(_)
+            | Refusal::StacksNotSaved(_)
             | Refusal::BadName
             | Refusal::NothingToCleanUp
             | Refusal::BadImageReference
@@ -101,6 +102,8 @@ pub enum Refusal {
     ContextsUnavailable(String),
     /// The settings file could not be written (the reason as it comes).
     SettingsNotSaved(String),
+    /// The list of remembered stacks could not be written (the reason as it comes).
+    StacksNotSaved(String),
     /// A new volume or network name breaks the naming rules.
     BadName,
     NothingToCleanUp,
@@ -539,13 +542,16 @@ pub struct Snapshot {
     pub pending: Vec<OpKey>,
     pub pulls: Vec<Pull>,
     pub compose_runs: Vec<ComposeRun>,
+    /// Remembered compose projects that have no container now (see [`crate::stacks`]).
+    /// Empty until the target's containers have been listed.
+    pub down_stacks: Vec<String>,
     /// Whether `docker compose` runs; `None` until it has been checked.
     pub compose_available: Option<bool>,
     pub usage: SystemUsage,
     pub daemon: DaemonStatus,
 }
 
-/// Incremental state delta: the list fields (`containers` to `compose_runs`, and
+/// Incremental state delta: the list fields (`containers` to `down_stacks`, and
 /// `usage`) are `None` when unchanged, so high-rate progress ticks (`pull`,
 /// `compose`) do not clone unaffected lists. `conn`, `target`, `compose_available`
 /// and `daemon` are sent whole every time.
@@ -561,6 +567,7 @@ pub struct StatePatch {
     pub pending: Option<Vec<OpKey>>,
     pub pulls: Option<Vec<Pull>>,
     pub compose_runs: Option<Vec<ComposeRun>>,
+    pub down_stacks: Option<Vec<String>>,
     /// Whether `docker compose` runs; `None` until it has been checked (not "unchanged").
     pub compose_available: Option<bool>,
     pub usage: Option<SystemUsage>,

@@ -1,5 +1,5 @@
-//! The app's own files under `$XDG_CONFIG_HOME/docker-stack/` (`config.toml`):
-//! atomic writes, and keeping a file that does not parse.
+//! The app's own files under `$XDG_CONFIG_HOME/docker-stack/` (`config.toml`,
+//! `stacks.toml`): atomic writes, and keeping a file that does not parse.
 
 use std::path::{Path, PathBuf};
 

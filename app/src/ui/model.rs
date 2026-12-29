@@ -105,6 +105,7 @@ pub fn meters_only(s: &Snapshot, p: &StatePatch) -> bool {
         && p.pending.is_none()
         && p.pulls.is_none()
         && p.compose_runs.is_none()
+        && p.down_stacks.is_none()
 }
 
 /// Applies a delta patch; stale revisions are ignored.
@@ -138,6 +139,9 @@ pub fn apply_patch(s: &mut Snapshot, p: StatePatch) {
     if let Some(v) = p.compose_runs {
         s.compose_runs = v;
     }
+    if let Some(v) = p.down_stacks {
+        s.down_stacks = v;
+    }
     if let Some(v) = p.usage {
         s.usage = v;
     }
@@ -153,6 +157,10 @@ pub enum Row {
         total: usize,
         collapsed: bool,
     },
+    /// A remembered stack that has no container.
+    DownStack {
+        project: String,
+    },
     Container {
         id: String,
         nested: bool,
@@ -163,7 +171,7 @@ impl Row {
     /// Stable identity, used to keep the selection across updates.
     pub fn key(&self) -> String {
         match self {
-            Row::Group { project, .. } => format!("group:{project}"),
+            Row::Group { project, .. } | Row::DownStack { project } => format!("group:{project}"),
             Row::Container { id, .. } => id.clone(),
         }
     }
@@ -181,9 +189,11 @@ fn matches(c: &Container, needle: &str) -> bool {
 
 /// Standalone containers come first, then the stacks, each sorted by name (the table
 /// takes every row after a stack's row, up to the next one, as its member). A group shows
-/// when any member passes the filters; its counts cover the whole project.
+/// when any member passes the filters; its counts cover the whole project. A stack that
+/// is `down` shows with the stopped containers, found by its name.
 pub fn build_rows(
     containers: &[Container],
+    down: &[String],
     filter: &str,
     show_stopped: bool,
     collapsed: &BTreeSet<String>,
@@ -234,6 +244,15 @@ pub fn build_rows(
             }));
         }
         entries.push((true, project.to_lowercase(), rows));
+    }
+    for project in down {
+        let name = project.to_lowercase();
+        if show_stopped && name.contains(&needle) {
+            let row = Row::DownStack {
+                project: project.clone(),
+            };
+            entries.push((true, name, vec![row]));
+        }
     }
     entries.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     entries.into_iter().flat_map(|(_, _, rows)| rows).collect()
@@ -1233,6 +1252,7 @@ mod tests {
                     total,
                     ..
                 } => format!("[{project} {running}/{total}]"),
+                Row::DownStack { project } => format!("[{project} down]"),
                 Row::Container { id, nested } => {
                     let name = &containers.iter().find(|c| &c.id == id).unwrap().name;
                     format!("{}{name}", if *nested { "  " } else { "" })
@@ -1271,7 +1291,7 @@ mod tests {
     #[test]
     fn rows_list_singles_before_groups() {
         let v = sample();
-        let rows = build_rows(&v, "", true, &BTreeSet::new());
+        let rows = build_rows(&v, &[], "", true, &BTreeSet::new());
         assert_eq!(
             names(&v, &rows),
             ["alpha", "zeta", "[app 1/2]", "  app-db-1", "  app-web-1"]
@@ -1282,7 +1302,7 @@ mod tests {
     fn rows_hide_stopped_and_empty_groups() {
         let mut v = sample();
         v[1].state = ContainerState::Exited;
-        let rows = build_rows(&v, "", false, &BTreeSet::new());
+        let rows = build_rows(&v, &[], "", false, &BTreeSet::new());
         assert_eq!(names(&v, &rows), ["zeta"]);
     }
 
@@ -1293,7 +1313,7 @@ mod tests {
             ContainerState::Running,
             Some(("shop", "worker")),
         )];
-        let rows = build_rows(&v, " WORKER ", false, &BTreeSet::new());
+        let rows = build_rows(&v, &[], " WORKER ", false, &BTreeSet::new());
         assert_eq!(names(&v, &rows), ["[shop 1/1]", "  custom"]);
     }
 
@@ -1301,7 +1321,7 @@ mod tests {
     fn rows_collapse_and_filter_case_insensitively() {
         let v = sample();
         let collapsed = BTreeSet::from(["app".to_owned()]);
-        let rows = build_rows(&v, "APP", true, &collapsed);
+        let rows = build_rows(&v, &[], "APP", true, &collapsed);
         assert_eq!(names(&v, &rows), ["[app 1/2]"]);
     }
 
@@ -1309,14 +1329,38 @@ mod tests {
     fn rows_show_stopped_stacks_and_omit_projects_with_no_containers() {
         let mut v = sample();
         v[1].state = ContainerState::Exited;
-        let rows = build_rows(&v, "", true, &BTreeSet::new());
+        let rows = build_rows(&v, &[], "", true, &BTreeSet::new());
         assert_eq!(
             names(&v, &rows),
             ["alpha", "zeta", "[app 0/2]", "  app-db-1", "  app-web-1"]
         );
         v.retain(|c| c.compose.is_none());
-        let rows = build_rows(&v, "", true, &BTreeSet::new());
+        let rows = build_rows(&v, &[], "", true, &BTreeSet::new());
         assert_eq!(names(&v, &rows), ["alpha", "zeta"]);
+    }
+
+    #[test]
+    fn rows_list_a_down_stack_among_the_stacks_with_the_stopped_items() {
+        let v = sample();
+        let down = ["Blog".to_owned(), "aaa".to_owned()];
+        let rows = |filter: &str, show_stopped| {
+            names(
+                &v,
+                &build_rows(
+                    &v,
+                    &down,
+                    filter,
+                    show_stopped,
+                    &BTreeSet::from(["app".into()]),
+                ),
+            )
+        };
+        assert_eq!(
+            rows("", true),
+            ["alpha", "zeta", "[aaa down]", "[app 1/2]", "[Blog down]"]
+        );
+        assert_eq!(rows("", false), ["zeta", "[app 1/2]"]);
+        assert_eq!(rows(" BLOG ", true), ["[Blog down]"]);
     }
 
     #[test]
@@ -1987,6 +2031,7 @@ mod tests {
             pending: vec![],
             pulls: vec![],
             compose_runs: vec![],
+            down_stacks: vec![],
             compose_available: Some(true),
             usage: SystemUsage {
                 disk_breakdown: Some(crate::dto::DiskBreakdown {

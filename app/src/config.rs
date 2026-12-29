@@ -78,6 +78,11 @@ pub fn resolve_path(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Opti
     Some(base.join("docker-stack/config.toml"))
 }
 
+/// `stacks.toml`, next to the settings (see [`crate::stacks`]).
+pub fn stacks_path() -> Option<PathBuf> {
+    path().map(|p| p.with_file_name("stacks.toml"))
+}
+
 fn path() -> Option<PathBuf> {
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);
