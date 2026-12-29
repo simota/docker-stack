@@ -32,7 +32,22 @@ It can replace the Docker Desktop dashboard for managing containers, images, vol
 
 ## Install
 
-There are no prebuilt packages yet. Clone the repository and build from source with `scripts/install.sh`.
+### Prebuilt binaries
+
+Each [release](https://github.com/simota/docker-stack/releases) carries an archive for Linux x86_64 and one for macOS on Apple silicon, with their checksums in `SHA256SUMS`. On any other machine, [build from source](#build-from-source).
+
+Linux (built on Ubuntu 24.04, glibc 2.39; needs Vulkan or OpenGL drivers):
+
+```sh
+tar -xzf docker-stack-*-linux-x86_64.tar.gz
+install -Dm755 docker-stack-*-linux-x86_64/docker-stack ~/.local/bin/docker-stack
+```
+
+macOS: unzip `docker-stack-*-macos-arm64.zip` and move `Docker Stack.app` to `/Applications`. The app is not notarized by Apple, so macOS blocks the first launch; allow it under System Settings → Privacy & Security → Open Anyway.
+
+### Build from source
+
+Clone the repository and build with `scripts/install.sh`.
 
 ```sh
 git clone https://github.com/simota/docker-stack.git
@@ -85,7 +100,7 @@ With the tray on (Settings → Background), the app shows a tray icon (in the me
 
 ### Update
 
-Pull the latest code and install again:
+If you installed a prebuilt binary, replace it with the one from the newer release. If you built from source, pull the latest code and install again:
 
 ```sh
 git pull

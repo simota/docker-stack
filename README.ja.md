@@ -27,7 +27,9 @@ Docker Stack は、Docker のコンテナ、イメージ、ボリューム、ネ
 
 ## インストール
 
-ビルド済みパッケージはまだありません。[Rust](https://rustup.rs) を用意し、ソースからビルドします。
+[リリースページ](https://github.com/simota/docker-stack/releases)で、Linux x86_64 用と macOS(Apple シリコン)用のビルド済みバイナリを配布しています。導入手順は[英語版 README](README.md#prebuilt-binaries) にあります。macOS 版は Apple の公証を受けていないため、初回起動時に「システム設定 → プライバシーとセキュリティ → このまま開く」で許可してください。
+
+ソースからビルドする場合は、[Rust](https://rustup.rs) を用意して次を実行します。
 
 ```sh
 git clone https://github.com/simota/docker-stack.git
